@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <RestorePackagesPath>C:\Users\user\.nuget\packages</RestorePackagesPath>
+    <NuGetPackageRoot>C:\Users\user\.nuget\packages\</NuGetPackageRoot>
+  </PropertyGroup>
+</Project>
