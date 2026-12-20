@@ -218,6 +218,7 @@
                             <TextBlock Text="密码提示（可选）" Style="{StaticResource FieldLabel}"/>
                             <TextBox Height="40" FontSize="13" Padding="10,8"
                                      VerticalContentAlignment="Center"
+                                     MaxLength="512"
                                      Text="{Binding EncHint, UpdateSourceTrigger=PropertyChanged}"/>
                             <TextBlock Text="提示将混淆保存在文件中，有本软件可查看。请勿直接写密码。"
                                        FontSize="11" Foreground="{StaticResource MutedBrush}"

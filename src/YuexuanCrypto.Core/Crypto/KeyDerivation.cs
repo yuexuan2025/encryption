@@ -23,6 +23,21 @@ public sealed record KdfParams(
         0,
         FormatConstants.PasswordIterations,
         1);
+
+    /// <summary>
+    /// 判断从容器头读到的 KDF 参数是否在可接受范围内。
+    /// 只用于拒绝明显恶意/损坏的取值（防止解密前就分配巨量内存或长时间运算），
+    /// 上限远高于现有文件使用的参数，因此不影响任何历史容器。
+    /// </summary>
+    public bool IsWithinSupportedLimits() => Algorithm switch
+    {
+        FormatConstants.KdfPbkdf2Sha256 => Iterations is >= 1 and <= 10_000_000,
+        FormatConstants.KdfArgon2id =>
+            MemoryKb is >= 8 and <= 1_048_576 &&   // 8 KiB ~ 1 GiB
+            Iterations is >= 1 and <= 64 &&
+            Parallelism is >= 1 and <= 16,
+        _ => false
+    };
 }
 
 /// <summary>由用户密码 + 软件因子派生密钥材料。</summary>

@@ -425,14 +425,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     long dirBytes = 0;
                     try
                     {
-                        foreach (var f in di.EnumerateFiles("*", SearchOption.AllDirectories))
+                        // 仅用于估算体积；跳过符号链接/联接点，避免统计时进入目录环
+                        foreach (var f in di.EnumerateFiles("*", new EnumerationOptions
+                        {
+                            RecurseSubdirectories = true,
+                            IgnoreInaccessible = false,
+                            AttributesToSkip = FileAttributes.ReparsePoint
+                        }))
                         {
                             dirBytes += f.Length;
                         }
                     }
                     catch
                     {
-                        // ignore
+                        // 估算失败时退回显示「文件夹」字样，不影响真正的加密流程
                     }
                     EncryptItems.Add(new FileItemViewModel
                     {
@@ -712,7 +718,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 if (s.IsDirectory)
                 {
-                    items.AddRange(CollectTree(s.FullPath, s.RelativePath));
+                    // 与核心共用同一套遍历规则（跳过符号链接/联接点，限制层级与数量）
+                    items.AddRange(SourceCollector.Collect([s.FullPath], CancellationToken.None));
                 }
                 else
                 {
@@ -927,45 +934,6 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             // ignore
         }
-    }
-
-    private static IEnumerable<SourceItem> CollectTree(string root, string rootName)
-    {
-        var list = new List<SourceItem>();
-        foreach (var dir in Directory.EnumerateDirectories(root, "*", new EnumerationOptions
-        {
-            RecurseSubdirectories = true,
-            IgnoreInaccessible = false,
-            AttributesToSkip = 0
-        }))
-        {
-            var rel = rootName + "/" + Path.GetRelativePath(root, dir).Replace('\\', '/');
-            if (YuexuanCrypto.Core.Security.PathGuard.TryNormalizeRelative(rel, out var norm))
-            {
-                list.Add(new SourceItem(dir, norm, true));
-            }
-        }
-        foreach (var file in Directory.EnumerateFiles(root, "*", new EnumerationOptions
-        {
-            RecurseSubdirectories = true,
-            IgnoreInaccessible = false,
-            AttributesToSkip = 0
-        }))
-        {
-            var rel = rootName + "/" + Path.GetRelativePath(root, file).Replace('\\', '/');
-            if (YuexuanCrypto.Core.Security.PathGuard.TryNormalizeRelative(rel, out var norm))
-            {
-                list.Add(new SourceItem(file, norm, false));
-            }
-        }
-        if (!Directory.EnumerateFileSystemEntries(root).Any())
-        {
-            if (YuexuanCrypto.Core.Security.PathGuard.TryNormalizeRelative(rootName, out var n))
-            {
-                list.Add(new SourceItem(root, n, true));
-            }
-        }
-        return list;
     }
 
     private static string MapError(CryptoException ex) => ex.Code switch

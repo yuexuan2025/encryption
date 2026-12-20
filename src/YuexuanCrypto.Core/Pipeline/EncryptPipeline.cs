@@ -75,14 +75,26 @@ public sealed record EncryptRequest(
     IReadOnlyList<SourceItem> Items,
     string Password,
     string? Hint,
-    string OutputPath);
+    string OutputPath)
+{
+    /// <summary>避免默认 ToString 把密码打进调试器、日志或异常信息。</summary>
+    public override string ToString() =>
+        $"EncryptRequest {{ Items = {Items.Count}, Hint = {(string.IsNullOrEmpty(Hint) ? "无" : "有")}, " +
+        $"OutputPath = {OutputPath}, Password = *** }}";
+}
 
 public sealed record DecryptRequest(
     string ContainerPath,
     string Password,
     string OutputDirectory,
     ConflictPolicy ConflictPolicy = ConflictPolicy.Ask,
-    Func<string, string, ConflictPolicy>? ConflictResolver = null);
+    Func<string, string, ConflictPolicy>? ConflictResolver = null)
+{
+    /// <summary>避免默认 ToString 把密码打进调试器、日志或异常信息。</summary>
+    public override string ToString() =>
+        $"DecryptRequest {{ ContainerPath = {ContainerPath}, OutputDirectory = {OutputDirectory}, " +
+        $"Policy = {ConflictPolicy}, Password = *** }}";
+}
 
 public sealed record EncryptResult(string OutputPath, int FileCount, int DirectoryCount, long TotalBytes);
 
@@ -95,6 +107,19 @@ public sealed record DecryptResult(int FileCount, int DirectoryCount, int Skippe
 /// <summary>采集目录/文件列表，规范化相对路径。</summary>
 public static class SourceCollector
 {
+    /// <summary>单次收集的项目数上限，避免异常目录树把内存与容器头撑爆。</summary>
+    public const int MaxEntryCount = 200_000;
+
+    /// <summary>目录层级上限（相对根目录），防御异常深的目录树。</summary>
+    public const int MaxDepth = 128;
+
+    private static readonly EnumerationOptions EntryOptions = new()
+    {
+        RecurseSubdirectories = false,
+        IgnoreInaccessible = false,
+        AttributesToSkip = 0
+    };
+
     public static List<SourceItem> Collect(IEnumerable<string> paths, CancellationToken ct)
     {
         var items = new List<SourceItem>();
@@ -118,39 +143,20 @@ public static class SourceCollector
             }
             else if (Directory.Exists(full))
             {
-                var rootName = new DirectoryInfo(full).Name;
-                foreach (var dir in Directory.EnumerateDirectories(full, "*", new EnumerationOptions
+                try
                 {
-                    RecurseSubdirectories = true,
-                    IgnoreInaccessible = false,
-                    AttributesToSkip = 0
-                }))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var rel = Path.GetRelativePath(full, dir).Replace('\\', '/');
-                    AddDir(items, seenDirs, rootName + "/" + rel);
+                    Walk(full, new DirectoryInfo(full).Name, items, seenDirs, seenFiles, ct);
                 }
-
-                foreach (var file in Directory.EnumerateFiles(full, "*", new EnumerationOptions
+                catch (CryptoException)
                 {
-                    RecurseSubdirectories = true,
-                    IgnoreInaccessible = false,
-                    AttributesToSkip = 0
-                }))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var rel = Path.GetRelativePath(full, file).Replace('\\', '/');
-                    AddFile(items, seenFiles, file, rootName + "/" + rel);
+                    throw;
                 }
-
-                // 空目录也保留
-                if (!Directory.EnumerateFileSystemEntries(full, "*", new EnumerationOptions
-                    {
-                        RecurseSubdirectories = true,
-                        AttributesToSkip = 0
-                    }).Any())
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    AddDir(items, seenDirs, rootName);
+                    throw new CryptoException(
+                        CryptoErrorCode.SourceUnavailable,
+                        $"无法读取目录：{full}（{ex.Message}）",
+                        ex);
                 }
             }
             else
@@ -160,6 +166,68 @@ public static class SourceCollector
         }
 
         return items;
+    }
+
+    /// <summary>逐层遍历目录：跳过符号链接/联接点，并限制层级与项目数。</summary>
+    private static void Walk(
+        string rootFull,
+        string rootName,
+        List<SourceItem> items,
+        HashSet<string> seenDirs,
+        HashSet<string> seenFiles,
+        CancellationToken ct)
+    {
+        var stack = new Stack<(string Full, string Rel, int Depth)>();
+        stack.Push((rootFull, "", 0));
+        var found = false;
+
+        while (stack.Count > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (dirFull, dirRel, depth) = stack.Pop();
+            if (depth > MaxDepth)
+            {
+                throw new CryptoException(
+                    CryptoErrorCode.InvalidArgument,
+                    $"目录层级超过上限（{MaxDepth} 层）：{dirRel}");
+            }
+
+            foreach (var entry in new DirectoryInfo(dirFull).EnumerateFileSystemInfos("*", EntryOptions))
+            {
+                ct.ThrowIfCancellationRequested();
+
+                // 符号链接 / 目录联接可能指向目录以外或形成环，一律不纳入加密范围
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+
+                found = true;
+                var rel = dirRel.Length == 0 ? entry.Name : dirRel + "/" + entry.Name;
+                if (entry is DirectoryInfo)
+                {
+                    AddDir(items, seenDirs, rootName + "/" + rel);
+                    stack.Push((entry.FullName, rel, depth + 1));
+                }
+                else
+                {
+                    AddFile(items, seenFiles, entry.FullName, rootName + "/" + rel);
+                }
+
+                if (items.Count > MaxEntryCount)
+                {
+                    throw new CryptoException(
+                        CryptoErrorCode.InvalidArgument,
+                        $"项目数量超过上限（{MaxEntryCount} 项），请分批加密。");
+                }
+            }
+        }
+
+        // 空目录也保留
+        if (!found)
+        {
+            AddDir(items, seenDirs, rootName);
+        }
     }
 
     private static void AddFile(List<SourceItem> items, HashSet<string> seenFiles, string fullPath, string relative)
@@ -210,6 +278,17 @@ public sealed class EncryptPipeline
         // 重复路径、文件与文件夹同名、父路径是文件，都会让容器永远解不出来，必须当场拒绝。
         var items = NormalizeItems(request.Items);
         var fileItems = items.Where(i => !i.IsDirectory).ToList();
+
+        // 提示块先编码并校验长度：超长提示会写出自己都解不开的容器，必须在建输出文件之前拒绝
+        byte[] hintBlob;
+        try
+        {
+            hintBlob = HintStore.Encode(request.Hint);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new CryptoException(CryptoErrorCode.InvalidArgument, ex.Message, ex);
+        }
 
         var outputFull = Path.GetFullPath(request.OutputPath);
         if (!outputFull.EndsWith(FormatConstants.ContainerExtension, StringComparison.OrdinalIgnoreCase))
@@ -278,6 +357,7 @@ public sealed class EncryptPipeline
         FileStream? fs = null;
         KeyDerivation.DerivedKeys? keys = null;
         StreamMac? mac = null;
+        var plainBuf = Array.Empty<byte>();
 
         try
         {
@@ -315,7 +395,6 @@ public sealed class EncryptPipeline
 
             var headerBlob = HeaderCipher.EncryptManifest(manifest, keys.HeaderKey);
             var wrappedKey = KeyDerivation.WrapFileKey(keys.WrapKey, keys.FileKey, salt, FormatConstants.Version);
-            var hintBlob = HintStore.Encode(request.Hint);
 
             // v2 固定头（含 KDF 参数，便于未来改参仍可解密）
             await WriteAsync(fs, FormatConstants.Magic, ct).ConfigureAwait(false);
@@ -339,7 +418,7 @@ public sealed class EncryptPipeline
             stage = OperationStage.Encrypting;
             ulong chunkIndex = 0;
             var cipherBuf = new byte[ChunkCipher.CipherSize(FormatConstants.ChunkPlainSize)];
-            var plainBuf = new byte[FormatConstants.ChunkPlainSize];
+            plainBuf = new byte[FormatConstants.ChunkPlainSize];
 
             foreach (var item in items)
             {
@@ -393,6 +472,8 @@ public sealed class EncryptPipeline
             await WriteAsync(fs, footer, ct).ConfigureAwait(false);
 
             await fs.FlushAsync(ct).ConfigureAwait(false);
+            // 落盘后再改名，避免断电/蓝屏时留下“名字对了但内容残缺”的容器
+            fs.Flush(flushToDisk: true);
             await fs.DisposeAsync().ConfigureAwait(false);
             fs = null;
 
@@ -433,6 +514,7 @@ public sealed class EncryptPipeline
         {
             keys?.Zero();
             mac?.Dispose();
+            SensitiveBuffer.Zero(plainBuf);
             if (fs is not null)
             {
                 await fs.DisposeAsync().ConfigureAwait(false);
@@ -446,6 +528,13 @@ public sealed class EncryptPipeline
     /// </summary>
     private static List<SourceItem> NormalizeItems(IReadOnlyList<SourceItem> items)
     {
+        if (items.Count > SourceCollector.MaxEntryCount)
+        {
+            throw new CryptoException(
+                CryptoErrorCode.InvalidArgument,
+                $"项目数量超过上限（{SourceCollector.MaxEntryCount} 项），请分批加密。");
+        }
+
         var result = new List<SourceItem>(items.Count);
         var indexByPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 

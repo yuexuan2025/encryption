@@ -13,6 +13,12 @@ public static class HintStore
     // 布局: marker "YXH1"(4) + len u32 + obfuscated bytes
     private static readonly byte[] Marker = "YXH1"u8.ToArray();
 
+    /// <summary>
+    /// 提示区编码后的硬上限（含 marker 与长度字段）。
+    /// 解密侧据此拒绝异常容器头，写入侧必须同样校验，否则会写出自己都解不开的容器。
+    /// </summary>
+    public const int MaxEncodedBytes = 4096;
+
     public static byte[] Encode(string? hint)
     {
         if (string.IsNullOrWhiteSpace(hint))
@@ -22,6 +28,10 @@ public static class HintStore
         var obfuscated = HintCodec.Obfuscate(hint!);
         var data = Encoding.UTF8.GetBytes(obfuscated);
         var output = new byte[4 + 4 + data.Length];
+        if (output.Length > MaxEncodedBytes)
+        {
+            throw new ArgumentException($"密码提示过长，最多约 {MaxEncodedBytes / 4 * 3} 个字符。", nameof(hint));
+        }
         Marker.CopyTo(output, 0);
         BitConverter.TryWriteBytes(output.AsSpan(4, 4), data.Length);
         data.CopyTo(output, 8);
@@ -39,7 +49,8 @@ public static class HintStore
             return null;
         }
         int len = BitConverter.ToInt32(blob.Slice(4, 4));
-        if (len < 0 || blob.Length < 8 + len)
+        // 用 long 比较，避免 8 + len 在 int 上溢出后绕过长度检查
+        if (len < 0 || (long)len + 8 > blob.Length)
         {
             return null;
         }

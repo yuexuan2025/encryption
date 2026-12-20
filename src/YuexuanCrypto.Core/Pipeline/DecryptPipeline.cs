@@ -61,6 +61,9 @@ public sealed class DecryptPipeline
         var tempOutputs = new List<string>();
         var pendingCommits = new List<(string Part, string Dest, string EntryPath)>();
         var createdDirs = new List<string>();
+        // 可复用的块缓冲：大文件解密时避免每 1 MiB 反复分配（明文缓冲用后清零）
+        var plainBuf = Array.Empty<byte>();
+        var chunkBuf = Array.Empty<byte>();
 
         // 本次操作内已占用的路径，用于识别容器内重名、文件与文件夹同名、父子路径冲突
         var acceptedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -117,6 +120,13 @@ public sealed class DecryptPipeline
                     par[0]);
             }
 
+            // 头部字段不受密码保护，必须先卡范围：否则一个几 KB 的恶意容器就能让本机
+            // 在验证密码之前分配数 GB 内存或长时间运算
+            if (!kdf.IsWithinSupportedLimits())
+            {
+                throw new CryptoException(CryptoErrorCode.Corrupted, "容器的密钥派生参数异常，已拒绝解密。");
+            }
+
             var wrappedKey = await ReadExactAsync(fs, FormatConstants.NonceSize + FormatConstants.KeySize + FormatConstants.TagSize, ct).ConfigureAwait(false)
                 ?? throw new CryptoException(CryptoErrorCode.Corrupted, "容器头不完整。");
 
@@ -140,7 +150,7 @@ public sealed class DecryptPipeline
             var hintLenBytes = await ReadExactAsync(fs, 4, ct).ConfigureAwait(false)
                 ?? throw new CryptoException(CryptoErrorCode.Corrupted, "容器头不完整。");
             uint hintLen = BitConverter.ToUInt32(hintLenBytes);
-            if (hintLen > 4096)
+            if (hintLen > HintStore.MaxEncodedBytes)
             {
                 throw new CryptoException(CryptoErrorCode.Corrupted, "容器头异常。");
             }
@@ -182,8 +192,43 @@ public sealed class DecryptPipeline
                 throw new CryptoException(CryptoErrorCode.Corrupted, "容器头已损坏。");
             }
 
-            filesTotal = manifest.Entries.Count(e => e.Type == EntryType.File);
-            bytesTotal = manifest.Entries.Where(e => e.Type == EntryType.File).Sum(e => e.Size);
+            filesTotal = 0;
+            bytesTotal = 0;
+            foreach (var entry in manifest.Entries)
+            {
+                if (entry.Type != EntryType.File)
+                {
+                    continue;
+                }
+                if (entry.Size < 0 || bytesTotal > long.MaxValue - entry.Size)
+                {
+                    throw new CryptoException(CryptoErrorCode.Corrupted, "容器头中的文件大小异常。");
+                }
+                filesTotal++;
+                bytesTotal += entry.Size;
+            }
+
+            // 解密前预检磁盘空间：两阶段提交在提交前会同时占用全部明文，
+            // 空间不足时应在开始前就报错，而不是跑到最后再回滚
+            try
+            {
+                var drive = new DriveInfo(Path.GetPathRoot(outputRoot) ?? "C:\\");
+                long need = bytesTotal + (16L << 20);
+                if (drive.IsReady && drive.AvailableFreeSpace < need)
+                {
+                    throw new CryptoException(
+                        CryptoErrorCode.DiskSpace,
+                        $"磁盘空间不足：需要约 {need / 1024.0 / 1024:F1} MB，可用 {drive.AvailableFreeSpace / 1024.0 / 1024:F1} MB。");
+                }
+            }
+            catch (CryptoException)
+            {
+                throw;
+            }
+            catch
+            {
+                // 无法检测时继续，写入失败会按单个文件跳过
+            }
 
             mac = new StreamMac(keys.TagKey);
             mac.Append(wrappedKey);
@@ -192,7 +237,8 @@ public sealed class DecryptPipeline
 
             stage = OperationStage.Decrypting;
             ulong chunkIndex = 0;
-            var plainBuf = new byte[FormatConstants.ChunkPlainSize];
+            plainBuf = new byte[FormatConstants.ChunkPlainSize];
+            chunkBuf = new byte[ChunkCipher.CipherSize(FormatConstants.ChunkPlainSize)];
 
             foreach (var entry in manifest.Entries)
             {
@@ -267,7 +313,7 @@ public sealed class DecryptPipeline
                     {
                         // 跳过也要把该文件的块读出并校验，保证后续块索引与 MAC 不错位
                         chunkIndex = await SkipFileChunksAsync(
-                            fs, keys.ChunkKey, entry.Size, chunkIndex, mac!, ct).ConfigureAwait(false);
+                            fs, keys.ChunkKey, entry.Size, chunkIndex, mac!, chunkBuf, plainBuf, ct).ConfigureAwait(false);
                         bytesDone += entry.Size;
                         filesDone++;
                         skipped++;
@@ -291,11 +337,14 @@ public sealed class DecryptPipeline
                             ct.ThrowIfCancellationRequested();
                             int plainLen = (int)Math.Min(FormatConstants.ChunkPlainSize, remaining);
                             int cipherLen = ChunkCipher.CipherSize(plainLen);
-                            var block = await ReadExactAsync(fs, cipherLen, ct).ConfigureAwait(false)
-                                ?? throw new CryptoException(CryptoErrorCode.Corrupted, $"数据块不完整：{entry.Path}");
-                            mac.Append(block);
+                            var block = chunkBuf.AsMemory(0, cipherLen);
+                            if (await ReadIntoAsync(fs, block, ct).ConfigureAwait(false) != cipherLen)
+                            {
+                                throw new CryptoException(CryptoErrorCode.Corrupted, $"数据块不完整：{entry.Path}");
+                            }
+                            mac.Append(block.Span);
 
-                            if (!ChunkCipher.TryDecryptChunk(keys.ChunkKey, chunkIndex, block, plainLen, plainBuf))
+                            if (!ChunkCipher.TryDecryptChunk(keys.ChunkKey, chunkIndex, block.Span, plainLen, plainBuf))
                             {
                                 throw new CryptoException(CryptoErrorCode.IntegrityFailed, "数据校验失败：文件已损坏或被篡改。");
                             }
@@ -308,6 +357,8 @@ public sealed class DecryptPipeline
                         }
 
                         await output.FlushAsync(ct).ConfigureAwait(false);
+                        // 落盘后再进入提交阶段，避免断电时文件只存在于系统缓存
+                        output.Flush(flushToDisk: true);
                     }
                 }
                 catch (Exception ex) when (ex is not CryptoException && ex is not OperationCanceledException)
@@ -317,7 +368,7 @@ public sealed class DecryptPipeline
                     if (remaining > 0)
                     {
                         chunkIndex = await SkipFileChunksAsync(
-                            fs, keys.ChunkKey, remaining, chunkIndex, mac!, ct).ConfigureAwait(false);
+                            fs, keys.ChunkKey, remaining, chunkIndex, mac!, chunkBuf, plainBuf, ct).ConfigureAwait(false);
                         bytesDone += remaining;
                     }
                     filesDone++;
@@ -440,6 +491,7 @@ public sealed class DecryptPipeline
         {
             keys?.Zero();
             mac?.Dispose();
+            SensitiveBuffer.Zero(plainBuf);
         }
     }
 
@@ -519,7 +571,7 @@ public sealed class DecryptPipeline
                 return null;
             }
             uint hintLen = BitConverter.ToUInt32(hintLenBuf);
-            if (hintLen > 4096)
+            if (hintLen > HintStore.MaxEncodedBytes)
             {
                 return null;
             }
@@ -542,19 +594,23 @@ public sealed class DecryptPipeline
         long size,
         ulong chunkIndex,
         StreamMac mac,
+        byte[] chunkBuf,
+        byte[] plainBuf,
         CancellationToken ct)
     {
         long remaining = size;
-        var plainBuf = new byte[FormatConstants.ChunkPlainSize];
         while (remaining > 0)
         {
             ct.ThrowIfCancellationRequested();
             int plainLen = (int)Math.Min(FormatConstants.ChunkPlainSize, remaining);
             int cipherLen = ChunkCipher.CipherSize(plainLen);
-            var block = await ReadExactAsync(fs, cipherLen, ct).ConfigureAwait(false)
-                ?? throw new CryptoException(CryptoErrorCode.Corrupted, "数据块不完整。");
-            mac.Append(block);
-            if (!ChunkCipher.TryDecryptChunk(chunkKey, chunkIndex, block, plainLen, plainBuf))
+            var block = chunkBuf.AsMemory(0, cipherLen);
+            if (await ReadIntoAsync(fs, block, ct).ConfigureAwait(false) != cipherLen)
+            {
+                throw new CryptoException(CryptoErrorCode.Corrupted, "数据块不完整。");
+            }
+            mac.Append(block.Span);
+            if (!ChunkCipher.TryDecryptChunk(chunkKey, chunkIndex, block.Span, plainLen, plainBuf))
             {
                 throw new CryptoException(CryptoErrorCode.IntegrityFailed, "数据校验失败：文件已损坏或被篡改。");
             }
@@ -672,16 +728,22 @@ public sealed class DecryptPipeline
     private static async Task<byte[]?> ReadExactAsync(Stream stream, int count, CancellationToken ct)
     {
         var buf = new byte[count];
-        int offset = 0;
-        while (offset < count)
+        return await ReadIntoAsync(stream, buf, ct).ConfigureAwait(false) == count ? buf : null;
+    }
+
+    /// <summary>把数据读满指定缓冲；返回实际读到的字节数（不足即遇到文件尾）。</summary>
+    private static async Task<int> ReadIntoAsync(Stream stream, Memory<byte> buffer, CancellationToken ct)
+    {
+        var offset = 0;
+        while (offset < buffer.Length)
         {
-            int n = await stream.ReadAsync(buf.AsMemory(offset, count - offset), ct).ConfigureAwait(false);
+            int n = await stream.ReadAsync(buffer[offset..], ct).ConfigureAwait(false);
             if (n <= 0)
             {
-                return null;
+                break;
             }
             offset += n;
         }
-        return buf;
+        return offset;
     }
 }

@@ -58,6 +58,12 @@ public static class Program
         await RunAsync("Decrypt_FileAndDirSameName_KeepsOthers", Test_Decrypt_FileAndDirSameName_KeepsOthers);
         await RunAsync("Decrypt_ParentFileConflict_KeepsOthers", Test_Decrypt_ParentFileConflict_KeepsOthers);
         await RunAsync("Decrypt_ExistingTarget_SkipsAndContinues", Test_Decrypt_ExistingTarget_SkipsAndContinues);
+        await RunAsync("Hint_TooLong_Rejected", Test_Hint_TooLong_Rejected);
+        await RunAsync("Hint_AtLimit_RoundTrip", Test_Hint_AtLimit_RoundTrip);
+        await RunAsync("Kdf_OutOfRange_Rejected", Test_Kdf_OutOfRange_Rejected);
+        await RunAsync("KdfParams_DefaultsAccepted", () => { Test_KdfParams_DefaultsAccepted(); return Task.CompletedTask; });
+        await RunAsync("Collect_SkipsReparsePoint", Test_Collect_SkipsReparsePoint);
+        await RunAsync("Encrypt_TooManyEntries_Rejected", Test_Encrypt_TooManyEntries_Rejected);
 
         Console.WriteLine(new string('-', 48));
         Console.WriteLine($"passed: {_passed}, failed: {_failed}");
@@ -1003,6 +1009,185 @@ public static class Program
         finally
         {
             Directory.Delete(dir, true);
+        }
+    }
+
+    private static async Task Test_Hint_TooLong_Rejected()
+    {
+        var dir = TempDir();
+        try
+        {
+            var src = Path.Combine(dir, "s.txt");
+            await File.WriteAllTextAsync(src, "x");
+            var items = SourceCollector.Collect([src], CancellationToken.None);
+            var outPath = Path.Combine(dir, "big-hint.yuexuan");
+            var hint = new string('a', 5000);
+
+            var code = CryptoErrorCode.None;
+            try
+            {
+                await new EncryptPipeline().EncryptAsync(
+                    new EncryptRequest(items, "pw", hint, outPath), null, CancellationToken.None);
+            }
+            catch (CryptoException ex)
+            {
+                code = ex.Code;
+            }
+
+            Assert(code == CryptoErrorCode.InvalidArgument, $"超长提示应被拒绝，实际 {code}");
+            Assert(!File.Exists(outPath), "不得生成容器");
+            Assert(Directory.GetFiles(dir, "*.part", SearchOption.AllDirectories).Length == 0, "不得留下 .part");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>提示写到接近上限仍必须能写能读，避免再次出现“能加密、解不开”。</summary>
+    private static async Task Test_Hint_AtLimit_RoundTrip()
+    {
+        var dir = TempDir();
+        try
+        {
+            var src = Path.Combine(dir, "s.txt");
+            await File.WriteAllTextAsync(src, "content");
+            var items = SourceCollector.Collect([src], CancellationToken.None);
+            var outPath = Path.Combine(dir, "hint-max.yuexuan");
+            var hint = new string('提', 512);
+
+            await new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(items, "pw", hint, outPath), null, CancellationToken.None);
+            Assert(DecryptPipeline.ReadHint(outPath) == hint, "提示应能原样读回");
+
+            var outDir = Path.Combine(dir, "out");
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(outPath, "pw", outDir), null, CancellationToken.None);
+            Assert(r.FileCount == 1, "应正常解出");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>头部 KDF 字段不受密码保护，越界必须在派生密钥之前拒绝。</summary>
+    private static async Task Test_Kdf_OutOfRange_Rejected()
+    {
+        var dir = TempDir();
+        try
+        {
+            var container = Path.Combine(dir, "kdf.yuexuan");
+            await BuildContainerAsync(container, "pw",
+                new CraftEntry("a.txt", EntryType.File, Encoding.UTF8.GetBytes("x")));
+
+            // v2 头：Magic(7)+Ver(2)+Salt(16)+algo(1) 之后依次是 mem(4)、iters(4)、par(1)
+            const int memOffset = 7 + 2 + 16 + 1;
+            const int itersOffset = memOffset + 4;
+            var outDir = Path.Combine(dir, "o");
+
+            var bytes = await File.ReadAllBytesAsync(container);
+            BitConverter.TryWriteBytes(bytes.AsSpan(memOffset, 4), 2_000_000u);
+            await File.WriteAllBytesAsync(container, bytes);
+            Assert(await DecryptErrorCodeAsync(container, outDir) == CryptoErrorCode.Corrupted, "超大内存参数应被拒绝");
+
+            bytes = await File.ReadAllBytesAsync(container);
+            BitConverter.TryWriteBytes(bytes.AsSpan(memOffset, 4), (uint)FormatConstants.Argon2MemoryKb);
+            BitConverter.TryWriteBytes(bytes.AsSpan(itersOffset, 4), 0u);
+            await File.WriteAllBytesAsync(container, bytes);
+            Assert(await DecryptErrorCodeAsync(container, outDir) == CryptoErrorCode.Corrupted, "迭代次数 0 应被拒绝");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static void Test_KdfParams_DefaultsAccepted()
+    {
+        Assert(KdfParams.DefaultArgon2id.IsWithinSupportedLimits(), "默认 Argon2id 参数应通过");
+        Assert(KdfParams.LegacyPbkdf2.IsWithinSupportedLimits(), "旧 PBKDF2 参数应通过");
+        Assert(!(KdfParams.DefaultArgon2id with { MemoryKb = 4_000_000 }).IsWithinSupportedLimits(), "超大内存应拒绝");
+        Assert(!(KdfParams.DefaultArgon2id with { Parallelism = 0 }).IsWithinSupportedLimits(), "并行度 0 应拒绝");
+        Assert(!(KdfParams.DefaultArgon2id with { Algorithm = 9 }).IsWithinSupportedLimits(), "未知算法应拒绝");
+    }
+
+    private static async Task Test_Collect_SkipsReparsePoint()
+    {
+        var dir = TempDir();
+        try
+        {
+            var root = Path.Combine(dir, "root");
+            Directory.CreateDirectory(root);
+            await File.WriteAllTextAsync(Path.Combine(root, "real.txt"), "real");
+
+            var outside = Path.Combine(dir, "outside");
+            Directory.CreateDirectory(outside);
+            await File.WriteAllTextAsync(Path.Combine(outside, "secret.txt"), "secret");
+
+            try
+            {
+                Directory.CreateSymbolicLink(Path.Combine(root, "link"), outside);
+            }
+            catch
+            {
+                return; // 无权限创建符号链接时跳过该用例
+            }
+
+            var items = SourceCollector.Collect([root], CancellationToken.None);
+            Assert(items.Any(i => i.RelativePath == "root/real.txt"), "普通文件应被收集");
+            Assert(items.All(i => !i.RelativePath.StartsWith("root/link", StringComparison.Ordinal)), "符号链接目录应被跳过");
+            Assert(items.All(i => !i.RelativePath.Contains("secret.txt")), "链接目标内容不得被收集");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static async Task Test_Encrypt_TooManyEntries_Rejected()
+    {
+        var dir = TempDir();
+        try
+        {
+            var items = new List<SourceItem>(SourceCollector.MaxEntryCount + 1);
+            for (var i = 0; i <= SourceCollector.MaxEntryCount; i++)
+            {
+                items.Add(new SourceItem("", $"f{i}.bin", false));
+            }
+
+            var outPath = Path.Combine(dir, "many.yuexuan");
+            var code = CryptoErrorCode.None;
+            try
+            {
+                await new EncryptPipeline().EncryptAsync(
+                    new EncryptRequest(items, "pw", null, outPath), null, CancellationToken.None);
+            }
+            catch (CryptoException ex)
+            {
+                code = ex.Code;
+            }
+
+            Assert(code == CryptoErrorCode.InvalidArgument, $"超过数量上限应被拒绝，实际 {code}");
+            Assert(!File.Exists(outPath), "不得生成容器");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static async Task<CryptoErrorCode> DecryptErrorCodeAsync(string container, string outDir)
+    {
+        try
+        {
+            await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(container, "pw", outDir), null, CancellationToken.None);
+            return CryptoErrorCode.None;
+        }
+        catch (CryptoException ex)
+        {
+            return ex.Code;
         }
     }
 
