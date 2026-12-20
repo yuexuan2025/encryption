@@ -36,7 +36,9 @@ public sealed class DecryptPipeline
         int filesTotal = 0;
         int skipped = 0;
         int renamed = 0;
+        int delivered = 0;
         var stage = OperationStage.Preparing;
+        var warnings = new List<string>();
 
         void Report(string? current = null)
         {
@@ -57,8 +59,15 @@ public sealed class DecryptPipeline
         KeyDerivation.DerivedKeys? keys = null;
         StreamMac? mac = null;
         var tempOutputs = new List<string>();
-        var pendingCommits = new List<(string Part, string Dest)>();
+        var pendingCommits = new List<(string Part, string Dest, string EntryPath)>();
         var createdDirs = new List<string>();
+
+        // 本次操作内已占用的路径，用于识别容器内重名、文件与文件夹同名、父子路径冲突
+        var acceptedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var acceptedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var dirsNeeded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var tempToken = Guid.NewGuid().ToString("N")[..8];
+        var partSerial = 0;
 
         try
         {
@@ -183,102 +192,143 @@ public sealed class DecryptPipeline
 
             stage = OperationStage.Decrypting;
             ulong chunkIndex = 0;
-            var cipherBuf = new byte[ChunkCipher.CipherSize(FormatConstants.ChunkPlainSize)];
             var plainBuf = new byte[FormatConstants.ChunkPlainSize];
 
-            // 先建目录
             foreach (var entry in manifest.Entries)
             {
                 ct.ThrowIfCancellationRequested();
-                if (entry.Type != EntryType.Directory)
-                {
-                    continue;
-                }
-                if (!PathGuard.TryMapUnderRoot(outputRoot, entry.Path, out var dirPath))
+
+                // 路径逃逸代表容器内容可疑，整包中止
+                if (!PathGuard.TryMapUnderRoot(outputRoot, entry.Path, out var targetPath))
                 {
                     throw new CryptoException(CryptoErrorCode.PathUnsafe, $"容器包含不安全路径：{entry.Path}");
                 }
-                if (!Directory.Exists(dirPath))
-                {
-                    Directory.CreateDirectory(dirPath);
-                    createdDirs.Add(dirPath);
-                }
-            }
 
-            foreach (var entry in manifest.Entries)
-            {
-                ct.ThrowIfCancellationRequested();
+                if (entry.Type == EntryType.Directory)
+                {
+                    if (acceptedFiles.Contains(targetPath) || HasFileAncestor(targetPath, acceptedFiles))
+                    {
+                        warnings.Add($"路径冲突，已跳过文件夹：{entry.Path}");
+                        continue;
+                    }
+
+                    acceptedDirs.Add(targetPath);
+                    if (Directory.Exists(targetPath))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        Directory.CreateDirectory(targetPath);
+                        createdDirs.Add(targetPath);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+                    {
+                        warnings.Add($"无法创建文件夹，已跳过：{entry.Path}（{ex.Message}）");
+                    }
+                    continue;
+                }
+
                 if (entry.Type != EntryType.File)
                 {
                     continue;
                 }
 
-                if (!PathGuard.TryMapUnderRoot(outputRoot, entry.Path, out var destPath))
+                if (entry.Size < 0)
                 {
-                    throw new CryptoException(CryptoErrorCode.PathUnsafe, $"容器包含不安全路径：{entry.Path}");
+                    filesDone++;
+                    skipped++;
+                    warnings.Add($"文件大小非法，已跳过：{entry.Path}");
+                    continue;
                 }
 
-                // 冲突处理（支持批量「全部应用」：由 ConflictResolver 维护 sticky 策略）
-                ConflictPolicy effective = request.ConflictPolicy;
-                if (File.Exists(destPath))
+                // 冲突逐个文件判定，不让单个冲突毁掉整包
+                var (conflictReason, canOverwrite) = DetectFileConflict(
+                    targetPath, acceptedFiles, acceptedDirs, dirsNeeded);
+                if (conflictReason is not null)
                 {
+                    var effective = request.ConflictPolicy;
                     if (effective == ConflictPolicy.Ask && request.ConflictResolver is not null)
                     {
-                        effective = request.ConflictResolver(entry.Path, destPath);
+                        effective = request.ConflictResolver(entry.Path, targetPath);
                     }
-                    if (effective == ConflictPolicy.Ask)
+
+                    if (effective == ConflictPolicy.Overwrite && canOverwrite)
                     {
-                        throw new CryptoException(CryptoErrorCode.InvalidArgument, $"目标已存在：{entry.Path}");
+                        // 允许覆盖同名文件：继续按原路径写出，提交阶段做备份替换
                     }
-                    if (effective == ConflictPolicy.Skip)
+                    else if (effective == ConflictPolicy.Rename)
                     {
-                        // 仍须读过该文件的分块以保持流对齐
-                        chunkIndex = await SkipFileChunksAsync(fs, keys.ChunkKey, entry.Size, chunkIndex, mac!, ct).ConfigureAwait(false);
+                        targetPath = MakeUniquePath(targetPath, acceptedFiles, acceptedDirs, dirsNeeded);
+                        renamed++;
+                    }
+                    else
+                    {
+                        // 跳过也要把该文件的块读出并校验，保证后续块索引与 MAC 不错位
+                        chunkIndex = await SkipFileChunksAsync(
+                            fs, keys.ChunkKey, entry.Size, chunkIndex, mac!, ct).ConfigureAwait(false);
+                        bytesDone += entry.Size;
                         filesDone++;
                         skipped++;
-                        bytesDone += entry.Size;
+                        warnings.Add($"{conflictReason}，已跳过：{entry.Path}");
                         Report(entry.Path);
                         continue;
-                    }
-                    if (effective == ConflictPolicy.Rename)
-                    {
-                        destPath = MakeUniquePath(destPath);
-                        renamed++;
                     }
                 }
 
                 Report(entry.Path);
-                // 先写 .part，全部校验通过后再提交，失败/取消只删 .part
-                var partPath = destPath + FormatConstants.PartExtension;
+                // 临时名带本次操作标识与序号，避免容器内重名时互相覆盖、也避免与其它实例同名冲突
+                var partPath = targetPath + "." + tempToken + "-" + (++partSerial) + FormatConstants.PartExtension;
                 tempOutputs.Add(partPath);
-                pendingCommits.Add((partPath, destPath));
-                await using (var output = EncryptPipeline.OpenWriteLongPath(partPath))
+                long remaining = entry.Size;
+                try
                 {
-                    long remaining = entry.Size;
-                    while (remaining > 0)
+                    await using (var output = EncryptPipeline.OpenWriteLongPath(partPath))
                     {
-                        ct.ThrowIfCancellationRequested();
-                        int plainLen = (int)Math.Min(FormatConstants.ChunkPlainSize, remaining);
-                        int cipherLen = ChunkCipher.CipherSize(plainLen);
-                        var block = await ReadExactAsync(fs, cipherLen, ct).ConfigureAwait(false)
-                            ?? throw new CryptoException(CryptoErrorCode.Corrupted, $"数据块不完整：{entry.Path}");
-                        mac.Append(block);
-
-                        if (!ChunkCipher.TryDecryptChunk(keys.ChunkKey, chunkIndex, block, plainLen, plainBuf))
+                        while (remaining > 0)
                         {
-                            throw new CryptoException(CryptoErrorCode.IntegrityFailed, "数据校验失败：文件已损坏或被篡改。");
+                            ct.ThrowIfCancellationRequested();
+                            int plainLen = (int)Math.Min(FormatConstants.ChunkPlainSize, remaining);
+                            int cipherLen = ChunkCipher.CipherSize(plainLen);
+                            var block = await ReadExactAsync(fs, cipherLen, ct).ConfigureAwait(false)
+                                ?? throw new CryptoException(CryptoErrorCode.Corrupted, $"数据块不完整：{entry.Path}");
+                            mac.Append(block);
+
+                            if (!ChunkCipher.TryDecryptChunk(keys.ChunkKey, chunkIndex, block, plainLen, plainBuf))
+                            {
+                                throw new CryptoException(CryptoErrorCode.IntegrityFailed, "数据校验失败：文件已损坏或被篡改。");
+                            }
+
+                            chunkIndex++;
+                            remaining -= plainLen;
+                            bytesDone += plainLen;
+                            await output.WriteAsync(plainBuf.AsMemory(0, plainLen), ct).ConfigureAwait(false);
+                            Report(entry.Path);
                         }
 
-                        await output.WriteAsync(plainBuf.AsMemory(0, plainLen), ct).ConfigureAwait(false);
-                        chunkIndex++;
-                        remaining -= plainLen;
-                        bytesDone += plainLen;
-                        Report(entry.Path);
+                        await output.FlushAsync(ct).ConfigureAwait(false);
                     }
-
-                    await output.FlushAsync(ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not CryptoException && ex is not OperationCanceledException)
+                {
+                    // 单个文件写不出去（权限、非法文件名、磁盘满等）只影响它自己
+                    TryDelete(partPath);
+                    if (remaining > 0)
+                    {
+                        chunkIndex = await SkipFileChunksAsync(
+                            fs, keys.ChunkKey, remaining, chunkIndex, mac!, ct).ConfigureAwait(false);
+                        bytesDone += remaining;
+                    }
+                    filesDone++;
+                    skipped++;
+                    warnings.Add($"无法写入，已跳过：{entry.Path}（{ex.Message}）");
+                    continue;
                 }
 
+                acceptedFiles.Add(targetPath);
+                MarkParentDirs(targetPath, dirsNeeded);
+                pendingCommits.Add((partPath, targetPath, entry.Path));
                 filesDone++;
             }
 
@@ -310,63 +360,66 @@ public sealed class DecryptPipeline
                 throw new CryptoException(CryptoErrorCode.Corrupted, "容器尾部存在多余数据。");
             }
 
-            // 校验全部通过后才提交；失败则回滚已覆盖文件
-            var backups = new List<(string Backup, string Dest, bool HadDest)>();
-            try
+            // 校验全部通过后才提交；逐个文件提交，单个失败不影响其它文件
+            foreach (var (part, dest, entryPath) in pendingCommits)
             {
-                foreach (var (part, dest) in pendingCommits)
+                try
                 {
-                    string? backup = null;
-                    bool hadDest = File.Exists(dest);
-                    if (hadDest)
+                    if (Directory.Exists(dest))
                     {
-                        backup = dest + ".yx-bak";
+                        TryDelete(part);
+                        skipped++;
+                        warnings.Add($"目标位置已存在同名文件夹，未写入：{entryPath}");
+                        continue;
+                    }
+
+                    string? backup = null;
+                    if (File.Exists(dest))
+                    {
+                        backup = dest + "." + tempToken + ".yx-bak";
                         TryDelete(backup);
                         File.Move(dest, backup);
                     }
-                    backups.Add((backup ?? "", dest, hadDest));
-                    File.Move(part, dest, overwrite: true);
-                }
-                // 全部成功，清理备份
-                foreach (var (backup, _, hadDest) in backups)
-                {
-                    if (hadDest)
-                    {
-                        TryDelete(backup);
-                    }
-                }
-            }
-            catch
-            {
-                // 回滚：删掉已换上的新文件，把备份移回去
-                foreach (var (backup, dest, hadDest) in backups)
-                {
+
                     try
                     {
-                        if (File.Exists(dest))
-                        {
-                            File.Delete(dest);
-                        }
-                        if (hadDest && File.Exists(backup))
-                        {
-                            File.Move(backup, dest);
-                        }
+                        File.Move(part, dest, overwrite: true);
                     }
                     catch
                     {
-                        // 尽力回滚
+                        // 只回滚这一个文件：把备份放回原位
+                        if (backup is not null && File.Exists(backup) && !File.Exists(dest))
+                        {
+                            File.Move(backup, dest);
+                        }
+                        throw;
                     }
+
+                    if (backup is not null)
+                    {
+                        TryDelete(backup);
+                    }
+                    delivered++;
                 }
-                foreach (var p in tempOutputs)
+                catch (Exception ex)
                 {
-                    TryDelete(p);
+                    TryDelete(part);
+                    skipped++;
+                    warnings.Add($"写入目标失败，已跳过：{entryPath}（{ex.Message}）");
                 }
-                throw new CryptoException(CryptoErrorCode.IoError, "写入目标文件失败，已回滚，未破坏原文件。");
             }
 
             stage = OperationStage.Completed;
             Report();
-            return new DecryptResult(filesDone, manifest.Entries.Count(e => e.Type == EntryType.Directory), skipped, renamed, bytesDone);
+            return new DecryptResult(
+                delivered,
+                manifest.Entries.Count(e => e.Type == EntryType.Directory),
+                skipped,
+                renamed,
+                bytesDone)
+            {
+                Warnings = warnings
+            };
         }
         catch (OperationCanceledException)
         {
@@ -511,19 +564,94 @@ public sealed class DecryptPipeline
         return chunkIndex;
     }
 
-    private static string MakeUniquePath(string path)
+    /// <summary>判定文件目标路径是否冲突；返回原因与是否允许覆盖同名文件。</summary>
+    private static (string? Reason, bool CanOverwrite) DetectFileConflict(
+        string destPath,
+        HashSet<string> acceptedFiles,
+        HashSet<string> acceptedDirs,
+        HashSet<string> dirsNeeded)
+    {
+        if (acceptedFiles.Contains(destPath))
+        {
+            return ("容器内存在重名文件", true);
+        }
+        if (acceptedDirs.Contains(destPath) || dirsNeeded.Contains(destPath))
+        {
+            return ("与本次解密创建的文件夹同名", false);
+        }
+        if (HasFileAncestor(destPath, acceptedFiles))
+        {
+            return ("父路径是文件", false);
+        }
+        if (File.Exists(destPath))
+        {
+            return ("目标已存在同名文件", true);
+        }
+        if (Directory.Exists(destPath))
+        {
+            return ("目标位置已存在同名文件夹", false);
+        }
+        return (null, false);
+    }
+
+    private static bool HasFileAncestor(string path, HashSet<string> acceptedFiles)
+    {
+        var parent = Path.GetDirectoryName(path);
+        while (!string.IsNullOrEmpty(parent))
+        {
+            if (acceptedFiles.Contains(parent))
+            {
+                return true;
+            }
+            var next = Path.GetDirectoryName(parent);
+            if (string.IsNullOrEmpty(next) || next == parent)
+            {
+                break;
+            }
+            parent = next;
+        }
+        return false;
+    }
+
+    /// <summary>登记某个文件的所有父目录，后续同名条目不能把它们变成文件。</summary>
+    private static void MarkParentDirs(string path, HashSet<string> dirsNeeded)
+    {
+        var parent = Path.GetDirectoryName(path);
+        while (!string.IsNullOrEmpty(parent))
+        {
+            dirsNeeded.Add(parent);
+            var next = Path.GetDirectoryName(parent);
+            if (string.IsNullOrEmpty(next) || next == parent)
+            {
+                break;
+            }
+            parent = next;
+        }
+    }
+
+    private static string MakeUniquePath(
+        string path,
+        HashSet<string> acceptedFiles,
+        HashSet<string> acceptedDirs,
+        HashSet<string> dirsNeeded)
     {
         var dir = Path.GetDirectoryName(path) ?? "";
         var name = Path.GetFileNameWithoutExtension(path);
         var ext = Path.GetExtension(path);
-        for (int i = 1; ; i++)
+        for (int i = 1; i < 100_000; i++)
         {
             var candidate = Path.Combine(dir, $"{name} ({i}){ext}");
-            if (!File.Exists(candidate))
+            if (File.Exists(candidate)
+                || Directory.Exists(candidate)
+                || acceptedFiles.Contains(candidate)
+                || acceptedDirs.Contains(candidate)
+                || dirsNeeded.Contains(candidate))
             {
-                return candidate;
+                continue;
             }
+            return candidate;
         }
+        throw new CryptoException(CryptoErrorCode.IoError, "目标目录中无法生成不冲突的文件名。");
     }
 
     private static void TryDelete(string path)

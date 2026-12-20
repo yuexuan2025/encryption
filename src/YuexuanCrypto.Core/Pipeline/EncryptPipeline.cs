@@ -86,7 +86,11 @@ public sealed record DecryptRequest(
 
 public sealed record EncryptResult(string OutputPath, int FileCount, int DirectoryCount, long TotalBytes);
 
-public sealed record DecryptResult(int FileCount, int DirectoryCount, int Skipped, int Renamed, long TotalBytes);
+public sealed record DecryptResult(int FileCount, int DirectoryCount, int Skipped, int Renamed, long TotalBytes)
+{
+    /// <summary>逐个文件的跳过/失败原因，供界面原样展示给用户。</summary>
+    public IReadOnlyList<string> Warnings { get; init; } = [];
+}
 
 /// <summary>采集目录/文件列表，规范化相对路径。</summary>
 public static class SourceCollector
@@ -94,7 +98,10 @@ public static class SourceCollector
     public static List<SourceItem> Collect(IEnumerable<string> paths, CancellationToken ct)
     {
         var items = new List<SourceItem>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // 目录按容器内路径去重；文件按磁盘真实路径去重。
+        // 多个不同来源对应同一容器内路径不能再静默丢弃，交给 EncryptPipeline 明确报错。
+        var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var path in paths)
         {
@@ -107,7 +114,7 @@ public static class SourceCollector
             var full = Path.GetFullPath(path);
             if (File.Exists(full))
             {
-                AddFile(items, seen, full, Path.GetFileName(full));
+                AddFile(items, seenFiles, full, Path.GetFileName(full));
             }
             else if (Directory.Exists(full))
             {
@@ -121,7 +128,7 @@ public static class SourceCollector
                 {
                     ct.ThrowIfCancellationRequested();
                     var rel = Path.GetRelativePath(full, dir).Replace('\\', '/');
-                    AddDir(items, seen, rootName + "/" + rel);
+                    AddDir(items, seenDirs, rootName + "/" + rel);
                 }
 
                 foreach (var file in Directory.EnumerateFiles(full, "*", new EnumerationOptions
@@ -133,7 +140,7 @@ public static class SourceCollector
                 {
                     ct.ThrowIfCancellationRequested();
                     var rel = Path.GetRelativePath(full, file).Replace('\\', '/');
-                    AddFile(items, seen, file, rootName + "/" + rel);
+                    AddFile(items, seenFiles, file, rootName + "/" + rel);
                 }
 
                 // 空目录也保留
@@ -143,7 +150,7 @@ public static class SourceCollector
                         AttributesToSkip = 0
                     }).Any())
                 {
-                    AddDir(items, seen, rootName);
+                    AddDir(items, seenDirs, rootName);
                 }
             }
             else
@@ -155,25 +162,25 @@ public static class SourceCollector
         return items;
     }
 
-    private static void AddFile(List<SourceItem> items, HashSet<string> seen, string fullPath, string relative)
+    private static void AddFile(List<SourceItem> items, HashSet<string> seenFiles, string fullPath, string relative)
     {
         if (!PathGuard.TryNormalizeRelative(relative, out var norm))
         {
             throw new CryptoException(CryptoErrorCode.PathUnsafe, $"不安全的路径：{relative}");
         }
-        if (seen.Add("F:" + norm))
+        if (seenFiles.Add(Path.GetFullPath(fullPath)))
         {
             items.Add(new SourceItem(fullPath, norm, false));
         }
     }
 
-    private static void AddDir(List<SourceItem> items, HashSet<string> seen, string relative)
+    private static void AddDir(List<SourceItem> items, HashSet<string> seenDirs, string relative)
     {
         if (!PathGuard.TryNormalizeRelative(relative, out var norm))
         {
             throw new CryptoException(CryptoErrorCode.PathUnsafe, $"不安全的路径：{relative}");
         }
-        if (seen.Add("D:" + norm))
+        if (seenDirs.Add(norm))
         {
             items.Add(new SourceItem("", norm, true));
         }
@@ -199,6 +206,11 @@ public sealed class EncryptPipeline
             throw new CryptoException(CryptoErrorCode.InvalidArgument, "密码不能为空。");
         }
 
+        // 在创建任何输出文件之前完成路径规范化和冲突校验：
+        // 重复路径、文件与文件夹同名、父路径是文件，都会让容器永远解不出来，必须当场拒绝。
+        var items = NormalizeItems(request.Items);
+        var fileItems = items.Where(i => !i.IsDirectory).ToList();
+
         var outputFull = Path.GetFullPath(request.OutputPath);
         if (!outputFull.EndsWith(FormatConstants.ContainerExtension, StringComparison.OrdinalIgnoreCase))
         {
@@ -214,14 +226,11 @@ public sealed class EncryptPipeline
 
         long totalBytes = 0;
         var sizeByPath = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        foreach (var item in request.Items)
+        foreach (var item in fileItems)
         {
-            if (!item.IsDirectory)
-            {
-                long len = new FileInfo(item.FullPath).Length;
-                sizeByPath[item.RelativePath] = len;
-                totalBytes += len;
-            }
+            long len = new FileInfo(item.FullPath).Length;
+            sizeByPath[item.RelativePath] = len;
+            totalBytes += len;
         }
 
         // 磁盘空间预检：容器约等于源数据 + 少量头开销
@@ -256,7 +265,7 @@ public sealed class EncryptPipeline
                 bytesDone,
                 totalBytes,
                 filesDone,
-                request.Items.Count(i => !i.IsDirectory),
+                fileItems.Count,
                 stage,
                 sw.Elapsed.TotalSeconds <= 0 ? 0 : bytesDone / sw.Elapsed.TotalSeconds,
                 sw.Elapsed,
@@ -293,14 +302,14 @@ public sealed class EncryptPipeline
                 HintObfuscated = string.IsNullOrWhiteSpace(request.Hint) ? null : HintCodec.Obfuscate(request.Hint!)
             };
 
-            foreach (var item in request.Items)
+            foreach (var item in items)
             {
                 ct.ThrowIfCancellationRequested();
                 manifest.Entries.Add(new ManifestEntry
                 {
                     Type = item.IsDirectory ? EntryType.Directory : EntryType.File,
                     Path = item.RelativePath,
-                    Size = item.IsDirectory ? 0 : new FileInfo(item.FullPath).Length
+                    Size = item.IsDirectory ? 0 : sizeByPath[item.RelativePath]
                 });
             }
 
@@ -332,7 +341,7 @@ public sealed class EncryptPipeline
             var cipherBuf = new byte[ChunkCipher.CipherSize(FormatConstants.ChunkPlainSize)];
             var plainBuf = new byte[FormatConstants.ChunkPlainSize];
 
-            foreach (var item in request.Items)
+            foreach (var item in items)
             {
                 ct.ThrowIfCancellationRequested();
                 if (item.IsDirectory)
@@ -394,8 +403,8 @@ public sealed class EncryptPipeline
             Report();
             return new EncryptResult(
                 outputFull,
-                request.Items.Count(i => !i.IsDirectory),
-                request.Items.Count(i => i.IsDirectory),
+                fileItems.Count,
+                items.Count - fileItems.Count,
                 totalBytes);
         }
         catch (OperationCanceledException)
@@ -429,6 +438,97 @@ public sealed class EncryptPipeline
                 await fs.DisposeAsync().ConfigureAwait(false);
             }
         }
+    }
+
+    /// <summary>
+    /// 规范化容器内相对路径，并拒绝会让容器无法解密的组合：
+    /// 同一来源重复添加（静默合并）、多个来源映射到同一路径、文件与文件夹同名、父路径是文件。
+    /// </summary>
+    private static List<SourceItem> NormalizeItems(IReadOnlyList<SourceItem> items)
+    {
+        var result = new List<SourceItem>(items.Count);
+        var indexByPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var item in items)
+        {
+            if (!PathGuard.TryNormalizeRelative(item.RelativePath, out var normalized))
+            {
+                throw new CryptoException(CryptoErrorCode.PathUnsafe, $"不安全的路径：{item.RelativePath}");
+            }
+
+            if (indexByPath.TryGetValue(normalized, out var existingIndex))
+            {
+                var existing = result[existingIndex];
+                if (existing.IsDirectory == item.IsDirectory && SameSource(existing.FullPath, item.FullPath))
+                {
+                    continue; // 同一个文件/文件夹被加了两次，合并即可
+                }
+
+                var detail = existing.IsDirectory != item.IsDirectory
+                    ? "同一路径既是文件又是文件夹"
+                    : "多个来源对应同一个容器内路径";
+                throw new CryptoException(
+                    CryptoErrorCode.InvalidArgument,
+                    $"{detail}：{normalized}（{DescribeSource(existing)} 与 {DescribeSource(item)}）。" +
+                    "请先重命名，或改为添加它们所在的文件夹后再加密。");
+            }
+
+            indexByPath[normalized] = result.Count;
+            result.Add(item with { RelativePath = normalized });
+        }
+
+        var filePaths = new HashSet<string>(
+            result.Where(i => !i.IsDirectory).Select(i => i.RelativePath),
+            StringComparer.OrdinalIgnoreCase);
+        if (filePaths.Count == 0)
+        {
+            return result;
+        }
+
+        // 文件之下不能再有内容：否则解包时既无法创建同名目录，也无法写入文件
+        foreach (var item in result)
+        {
+            for (var parent = ParentOf(item.RelativePath); parent.Length > 0; parent = ParentOf(parent))
+            {
+                if (filePaths.Contains(parent))
+                {
+                    throw new CryptoException(
+                        CryptoErrorCode.InvalidArgument,
+                        $"路径冲突：{item.RelativePath} 位于文件 {parent} 之下，无法同时加密。" +
+                        "请先调整选择后再试。");
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static string ParentOf(string relativePath)
+    {
+        var index = relativePath.LastIndexOf('/');
+        return index < 0 ? "" : relativePath[..index];
+    }
+
+    private static bool SameSource(string left, string right)
+    {
+        if (left.Length == 0 || right.Length == 0)
+        {
+            return left.Length == right.Length;
+        }
+        try
+        {
+            return string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static string DescribeSource(SourceItem item)
+    {
+        var kind = item.IsDirectory ? "文件夹" : "文件";
+        return item.FullPath.Length == 0 ? kind : $"{kind} {item.FullPath}";
     }
 
     private static void TryDelete(FileStream? fs, string partPath)

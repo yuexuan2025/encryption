@@ -830,9 +830,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
             }
             ProgressPercent = 100;
             IsIndeterminate = false;
-            StatusText = $"解密完成：{result2.FileCount} 个文件";
+            StatusText = result2.Skipped > 0
+                ? $"解密完成：{result2.FileCount} 个文件，{result2.Skipped} 项跳过"
+                : $"解密完成：{result2.FileCount} 个文件";
+            var skippedText = BuildSkippedText(result2.Warnings);
             var open = MessageBox.Show(
-                $"解密完成。\n\n输出目录：{DecTargetFolder}\n文件数：{result2.FileCount}\n跳过：{result2.Skipped}  改名：{result2.Renamed}\n\n是否打开输出文件夹？",
+                $"解密完成。\n\n输出目录：{DecTargetFolder}\n文件数：{result2.FileCount}\n跳过：{result2.Skipped}  改名：{result2.Renamed}{skippedText}\n\n是否打开输出文件夹？",
                 "文件加密",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Information);
@@ -977,6 +980,22 @@ public sealed class MainViewModel : INotifyPropertyChanged
         CryptoErrorCode.IoError => ex.Message,
         _ => ex.Message
     };
+
+    /// <summary>逐个文件的跳过/失败原因，最多列 6 条，避免弹窗过长。</summary>
+    private static string BuildSkippedText(IReadOnlyList<string> warnings)
+    {
+        if (warnings.Count == 0)
+        {
+            return "";
+        }
+        const int maxShown = 6;
+        var text = "\n\n以下项目未解出（原有文件未受影响）：\n· " + string.Join("\n· ", warnings.Take(maxShown));
+        if (warnings.Count > maxShown)
+        {
+            text += $"\n· …另有 {warnings.Count - maxShown} 项";
+        }
+        return text;
+    }
 
     private static string FormatSize(long bytes)
     {

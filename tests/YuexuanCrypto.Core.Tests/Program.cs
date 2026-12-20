@@ -47,6 +47,18 @@ public static class Program
         await RunAsync("MidStreamCancel_NoPartLeft", Test_MidStreamCancel_NoPartLeft);
         await RunAsync("SaltTamper_FailsUnwrap", Test_SaltTamper_FailsUnwrap);
 
+        // 同名/同路径冲突：加密侧必须拒绝，解密侧必须逐个文件容错
+        await RunAsync("Encrypt_DuplicateFileNames_Rejected", Test_Encrypt_DuplicateFileNames_Rejected);
+        await RunAsync("Encrypt_DuplicateFolderNames_Rejected", Test_Encrypt_DuplicateFolderNames_Rejected);
+        await RunAsync("Encrypt_FileAndFolderSameName_Rejected", Test_Encrypt_FileAndFolderSameName_Rejected);
+        await RunAsync("Encrypt_ParentFileConflict_Rejected", Test_Encrypt_ParentFileConflict_Rejected);
+        await RunAsync("Encrypt_SameSourceTwice_Deduped", Test_Encrypt_SameSourceTwice_Deduped);
+        await RunAsync("Encrypt_SameFolderTwice_Deduped", Test_Encrypt_SameFolderTwice_Deduped);
+        await RunAsync("Decrypt_DuplicatePaths_KeepsOthers", Test_Decrypt_DuplicatePaths_KeepsOthers);
+        await RunAsync("Decrypt_FileAndDirSameName_KeepsOthers", Test_Decrypt_FileAndDirSameName_KeepsOthers);
+        await RunAsync("Decrypt_ParentFileConflict_KeepsOthers", Test_Decrypt_ParentFileConflict_KeepsOthers);
+        await RunAsync("Decrypt_ExistingTarget_SkipsAndContinues", Test_Decrypt_ExistingTarget_SkipsAndContinues);
+
         Console.WriteLine(new string('-', 48));
         Console.WriteLine($"passed: {_passed}, failed: {_failed}");
         foreach (var f in Failures)
@@ -698,5 +710,412 @@ public static class Program
         {
             Directory.Delete(dir, true);
         }
+    }
+
+    // ================= 同名/同路径冲突回归 =================
+
+    /// <summary>模拟界面：两个不同来源被规范化成同一个容器内路径。</summary>
+    private static async Task Test_Encrypt_DuplicateFileNames_Rejected()
+    {
+        var dir = TempDir();
+        try
+        {
+            var (f1, f2) = await MakeSameNameFilesAsync(dir);
+            var outPath = Path.Combine(dir, "dup.yuexuan");
+            var items = new List<SourceItem> { new(f1, "同名.txt", false), new(f2, "同名.txt", false) };
+
+            var rejected = await ExpectEncryptRejectedAsync(dir, items, outPath);
+            Assert(rejected, "两个同名文件应直接拒绝");
+            Assert(!File.Exists(outPath), "不得生成容器");
+            Assert(Directory.GetFiles(dir, "*.part", SearchOption.AllDirectories).Length == 0, "不得留下 .part");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static async Task Test_Encrypt_DuplicateFolderNames_Rejected()
+    {
+        var dir = TempDir();
+        try
+        {
+            // 两个不同父目录下都叫「资料」的文件夹
+            var d1 = Path.Combine(dir, "p1", "资料");
+            var d2 = Path.Combine(dir, "p2", "资料");
+            Directory.CreateDirectory(d1);
+            Directory.CreateDirectory(d2);
+            var f1 = Path.Combine(d1, "a.txt");
+            var f2 = Path.Combine(d2, "b.txt");
+            await File.WriteAllTextAsync(f1, "one");
+            await File.WriteAllTextAsync(f2, "two");
+
+            var items = new List<SourceItem>
+            {
+                new(d1, "资料", true),
+                new(f1, "资料/a.txt", false),
+                new(d2, "资料", true),
+                new(f2, "资料/b.txt", false)
+            };
+            var outPath = Path.Combine(dir, "dupfolder.yuexuan");
+
+            var rejected = await ExpectEncryptRejectedAsync(dir, items, outPath);
+            Assert(rejected, "两个同名文件夹应直接拒绝");
+            Assert(!File.Exists(outPath), "不得生成容器");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static async Task Test_Encrypt_FileAndFolderSameName_Rejected()
+    {
+        var dir = TempDir();
+        try
+        {
+            // 一个文件叫「资料」，另一个文件夹也叫「资料」
+            var filePath = Path.Combine(dir, "x", "资料");
+            var folderPath = Path.Combine(dir, "y", "资料");
+            Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
+            Directory.CreateDirectory(folderPath);
+            await File.WriteAllTextAsync(filePath, "file-content");
+
+            var items = new List<SourceItem>
+            {
+                new(filePath, "资料", false),
+                new(folderPath, "资料", true)
+            };
+            var outPath = Path.Combine(dir, "mixed.yuexuan");
+
+            var rejected = await ExpectEncryptRejectedAsync(dir, items, outPath);
+            Assert(rejected, "文件与文件夹同名应直接拒绝");
+            Assert(!File.Exists(outPath), "不得生成容器");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static async Task Test_Encrypt_ParentFileConflict_Rejected()
+    {
+        var dir = TempDir();
+        try
+        {
+            // 文件「a」与「a/b.txt」：父路径是文件，解包时无法创建
+            var a = Path.Combine(dir, "s1", "a");
+            Directory.CreateDirectory(Path.GetDirectoryName(a)!);
+            await File.WriteAllTextAsync(a, "A");
+            var b = Path.Combine(dir, "s2", "b.txt");
+            Directory.CreateDirectory(Path.GetDirectoryName(b)!);
+            await File.WriteAllTextAsync(b, "B");
+
+            var items = new List<SourceItem> { new(a, "a", false), new(b, "a/b.txt", false) };
+            var outPath = Path.Combine(dir, "parent.yuexuan");
+
+            var rejected = await ExpectEncryptRejectedAsync(dir, items, outPath);
+            Assert(rejected, "父路径是文件时应直接拒绝");
+            Assert(!File.Exists(outPath), "不得生成容器");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static async Task Test_Encrypt_SameSourceTwice_Deduped()
+    {
+        var dir = TempDir();
+        try
+        {
+            var src = Path.Combine(dir, "s.txt");
+            await File.WriteAllTextAsync(src, "only-once");
+            var items = new List<SourceItem> { new(src, "s.txt", false), new(src, "s.txt", false) };
+            var outPath = Path.Combine(dir, "same.yuexuan");
+
+            await new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(items, "pw", null, outPath), null, CancellationToken.None);
+
+            var outDir = Path.Combine(dir, "out");
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(outPath, "pw", outDir, ConflictPolicy.Overwrite), null, CancellationToken.None);
+            Assert(r.FileCount == 1, $"同一来源重复添加应合并为一个，实际 {r.FileCount}");
+            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, "s.txt")) == "only-once", "内容");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static async Task Test_Encrypt_SameFolderTwice_Deduped()
+    {
+        var dir = TempDir();
+        try
+        {
+            var folder = Path.Combine(dir, "资料");
+            Directory.CreateDirectory(Path.Combine(folder, "子目录"));
+            var file = Path.Combine(folder, "a.txt");
+            await File.WriteAllTextAsync(file, "folder-content");
+
+            // 界面把同一个文件夹加了两次：目录项与文件项都重复
+            var items = new List<SourceItem>
+            {
+                new(folder, "资料", true),
+                new(Path.Combine(folder, "子目录"), "资料/子目录", true),
+                new(file, "资料/a.txt", false),
+                new(folder, "资料", true),
+                new(Path.Combine(folder, "子目录"), "资料/子目录", true),
+                new(file, "资料/a.txt", false)
+            };
+            var outPath = Path.Combine(dir, "folder2.yuexuan");
+            await new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(items, "pw", null, outPath), null, CancellationToken.None);
+
+            var outDir = Path.Combine(dir, "out");
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(outPath, "pw", outDir, ConflictPolicy.Overwrite), null, CancellationToken.None);
+            Assert(r.FileCount == 1 && r.Skipped == 0, $"应合并为 1 个文件，实际 {r.FileCount}/{r.Skipped}");
+            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, "资料", "a.txt")) == "folder-content", "内容");
+            Assert(Directory.Exists(Path.Combine(outDir, "资料", "子目录")), "子目录");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>手工构造容器：允许写入重复路径等「界面已经拦不住」的历史/异常布局。</summary>
+    private sealed record CraftEntry(string Path, EntryType Type, byte[] Content);
+
+    private static async Task Test_Decrypt_DuplicatePaths_KeepsOthers()
+    {
+        var dir = TempDir();
+        try
+        {
+            var container = Path.Combine(dir, "dup.yuexuan");
+            await BuildContainerAsync(container, "pw",
+                new CraftEntry("a.txt", EntryType.File, Encoding.UTF8.GetBytes("one")),
+                new CraftEntry("a.txt", EntryType.File, Encoding.UTF8.GetBytes("two")),
+                new CraftEntry("b.txt", EntryType.File, Encoding.UTF8.GetBytes("keep")));
+
+            var outDir = Path.Combine(dir, "out");
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(container, "pw", outDir), null, CancellationToken.None);
+
+            Assert(File.Exists(Path.Combine(outDir, "a.txt")), "重复路径的首个应写出");
+            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, "a.txt")) == "one", "首个内容");
+            Assert(File.Exists(Path.Combine(outDir, "b.txt")), "其它文件不得因冲突丢失");
+            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, "b.txt")) == "keep", "其它文件内容");
+            Assert(r.Skipped == 1, $"应跳过 1 个，实际 {r.Skipped}");
+            Assert(r.FileCount == 2, $"应写出 2 个，实际 {r.FileCount}");
+            Assert(r.Warnings.Count == 1 && r.Warnings[0].Contains("重名"), "应给出重名跳过报告");
+            Assert(Directory.GetFiles(outDir, "*.part", SearchOption.AllDirectories).Length == 0, "不得留下 .part");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static async Task Test_Decrypt_FileAndDirSameName_KeepsOthers()
+    {
+        var dir = TempDir();
+        try
+        {
+            var container = Path.Combine(dir, "mixed.yuexuan");
+            await BuildContainerAsync(container, "pw",
+                new CraftEntry("x", EntryType.Directory, []),
+                new CraftEntry("x", EntryType.File, Encoding.UTF8.GetBytes("data")),
+                new CraftEntry("ok.txt", EntryType.File, Encoding.UTF8.GetBytes("ok")));
+
+            var outDir = Path.Combine(dir, "out");
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(container, "pw", outDir), null, CancellationToken.None);
+
+            Assert(Directory.Exists(Path.Combine(outDir, "x")), "同名文件夹应保留");
+            Assert(File.Exists(Path.Combine(outDir, "ok.txt")), "其它文件不得丢失");
+            Assert(r.Skipped == 1, $"应跳过 1 个，实际 {r.Skipped}");
+            Assert(r.Warnings.Count == 1 && r.Warnings[0].Contains("文件夹"), "应给出同名文件夹跳过报告");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static async Task Test_Decrypt_ParentFileConflict_KeepsOthers()
+    {
+        var dir = TempDir();
+        try
+        {
+            var container = Path.Combine(dir, "parent.yuexuan");
+            await BuildContainerAsync(container, "pw",
+                new CraftEntry("a", EntryType.File, Encoding.UTF8.GetBytes("A")),
+                new CraftEntry("a/b.txt", EntryType.File, Encoding.UTF8.GetBytes("B")),
+                new CraftEntry("c.txt", EntryType.File, Encoding.UTF8.GetBytes("C")));
+
+            var outDir = Path.Combine(dir, "out");
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(container, "pw", outDir), null, CancellationToken.None);
+
+            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, "a")) == "A", "父文件应写出");
+            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, "c.txt")) == "C", "其它文件不得丢失");
+            Assert(!File.Exists(Path.Combine(outDir, "a", "b.txt")), "文件之下的条目不应写出");
+            Assert(r.Skipped == 1, $"应跳过 1 个，实际 {r.Skipped}");
+            Assert(r.Warnings.Count == 1 && r.Warnings[0].Contains("父路径是文件"), "应给出父子冲突跳过报告");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static async Task Test_Decrypt_ExistingTarget_SkipsAndContinues()
+    {
+        var dir = TempDir();
+        try
+        {
+            var f1 = Path.Combine(dir, "one.txt");
+            var f2 = Path.Combine(dir, "two.txt");
+            await File.WriteAllTextAsync(f1, "NEW-ONE");
+            await File.WriteAllTextAsync(f2, "NEW-TWO");
+            var items = SourceCollector.Collect([f1, f2], CancellationToken.None);
+            var container = Path.Combine(dir, "c.yuexuan");
+            await new EncryptPipeline().EncryptAsync(new EncryptRequest(items, "pw", null, container), null, CancellationToken.None);
+
+            var outDir = Path.Combine(dir, "out");
+            Directory.CreateDirectory(outDir);
+            await File.WriteAllTextAsync(Path.Combine(outDir, "one.txt"), "OLD-ONE");
+
+            // 未提供冲突回调（核心 API 默认场景）：跳过冲突文件，其余照常解出
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(container, "pw", outDir), null, CancellationToken.None);
+
+            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, "one.txt")) == "OLD-ONE", "已存在文件不得被覆盖");
+            Assert(File.Exists(Path.Combine(outDir, "two.txt")), "其它文件必须照常解出");
+            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, "two.txt")) == "NEW-TWO", "其它文件内容");
+            Assert(r.Skipped == 1, $"应跳过 1 个，实际 {r.Skipped}");
+            Assert(r.FileCount == 1, $"应只写出 1 个，实际 {r.FileCount}");
+            Assert(r.Warnings.Count == 1 && r.Warnings[0].Contains("目标已存在同名文件"), "应给出已存在跳过报告");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static async Task<(string, string)> MakeSameNameFilesAsync(string dir)
+    {
+        var d1 = Path.Combine(dir, "d1");
+        var d2 = Path.Combine(dir, "d2");
+        Directory.CreateDirectory(d1);
+        Directory.CreateDirectory(d2);
+        var f1 = Path.Combine(d1, "同名.txt");
+        var f2 = Path.Combine(d2, "同名.txt");
+        await File.WriteAllTextAsync(f1, "one");
+        await File.WriteAllTextAsync(f2, "two");
+        return (f1, f2);
+    }
+
+    private static async Task<bool> ExpectEncryptRejectedAsync(string dir, List<SourceItem> items, string outPath)
+    {
+        try
+        {
+            await new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(items, "pw", null, outPath), null, CancellationToken.None);
+            return false;
+        }
+        catch (CryptoException ex)
+        {
+            return ex.Code == CryptoErrorCode.InvalidArgument;
+        }
+    }
+
+    /// <summary>
+    /// 用核心原语手工拼容器（与 EncryptPipeline 的写出布局一致），
+    /// 用于构造界面已经拦不住、但历史文件里可能存在的异常 manifest。
+    /// </summary>
+    private static async Task BuildContainerAsync(string path, string password, params CraftEntry[] entries)
+    {
+        var manifest = new Manifest();
+        foreach (var e in entries)
+        {
+            manifest.Entries.Add(new ManifestEntry
+            {
+                Type = e.Type,
+                Path = e.Path,
+                Size = e.Type == EntryType.File ? e.Content.Length : 0
+            });
+        }
+
+        var salt = new byte[FormatConstants.SaltSize];
+        RandomNumberGenerator.Fill(salt);
+        var kdf = KdfParams.DefaultArgon2id;
+        var keys = KeyDerivation.CreateForEncryption(Encoding.UTF8.GetBytes(password), salt, kdf);
+        try
+        {
+            var headerBlob = HeaderCipher.EncryptManifest(manifest, keys.HeaderKey);
+            var wrappedKey = KeyDerivation.WrapFileKey(keys.WrapKey, keys.FileKey, salt, FormatConstants.Version);
+            var hintBlob = HintStore.Encode(null);
+
+            await using var fs = new FileStream(path, FileMode.Create, FileAccess.Write);
+            await fs.WriteAsync(FormatConstants.Magic);
+            await fs.WriteAsync(BitConverter.GetBytes(FormatConstants.Version));
+            await fs.WriteAsync(salt);
+            fs.WriteByte(kdf.Algorithm);
+            await fs.WriteAsync(BitConverter.GetBytes((uint)kdf.MemoryKb));
+            await fs.WriteAsync(BitConverter.GetBytes((uint)kdf.Iterations));
+            fs.WriteByte((byte)kdf.Parallelism);
+            await fs.WriteAsync(wrappedKey);
+            await fs.WriteAsync(BitConverter.GetBytes((uint)headerBlob.Length));
+            await fs.WriteAsync(headerBlob);
+            await fs.WriteAsync(BitConverter.GetBytes((uint)hintBlob.Length));
+            await fs.WriteAsync(hintBlob);
+
+            using var mac = new StreamMac(keys.TagKey);
+            mac.Append(wrappedKey);
+            mac.Append(headerBlob);
+            mac.Append(hintBlob);
+
+            ulong chunkIndex = 0;
+            foreach (var e in entries)
+            {
+                if (e.Type != EntryType.File)
+                {
+                    continue;
+                }
+                chunkIndex = await AppendFileChunksAsync(fs, keys.ChunkKey, chunkIndex, e.Content, mac);
+            }
+
+            var footer = new byte[8 + FormatConstants.MacSize];
+            BitConverter.TryWriteBytes(footer.AsSpan(0, 8), chunkIndex);
+            mac.GetFinal().CopyTo(footer, 8);
+            await fs.WriteAsync(footer);
+            await fs.FlushAsync();
+        }
+        finally
+        {
+            keys.Zero();
+        }
+    }
+
+    private static async Task<ulong> AppendFileChunksAsync(
+        Stream output, byte[] chunkKey, ulong chunkIndex, byte[] content, StreamMac mac)
+    {
+        var plainBuf = new byte[FormatConstants.ChunkPlainSize];
+        var cipherBuf = new byte[ChunkCipher.CipherSize(FormatConstants.ChunkPlainSize)];
+        var offset = 0;
+        while (offset < content.Length)
+        {
+            var len = Math.Min(FormatConstants.ChunkPlainSize, content.Length - offset);
+            Array.Copy(content, offset, plainBuf, 0, len);
+            var written = ChunkCipher.EncryptChunk(chunkKey, chunkIndex++, plainBuf.AsSpan(0, len), cipherBuf);
+            await output.WriteAsync(cipherBuf.AsMemory(0, written));
+            mac.Append(cipherBuf.AsSpan(0, written));
+            offset += len;
+        }
+        return chunkIndex;
     }
 }
