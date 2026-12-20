@@ -1,7 +1,7 @@
 文件加密（.yuexuan 容器）
 
 
-[![平台](https://img.shields.io/badge/平台-Windows-green)](#)
+[![平台](https://img.shields.io/badge/平台-Windows-green)](#) [![架构](https://img.shields.io/badge/架构-x64-blue)](#) [![分发](https://img.shields.io/badge/分发-单文件免安装-brightgreen)](#)
 
 【这是什么】
 
