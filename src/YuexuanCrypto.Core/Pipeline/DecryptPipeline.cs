@@ -239,6 +239,7 @@ public sealed class DecryptPipeline
             ulong chunkIndex = 0;
             plainBuf = new byte[FormatConstants.ChunkPlainSize];
             chunkBuf = new byte[ChunkCipher.CipherSize(FormatConstants.ChunkPlainSize)];
+            CleanupPartFiles(outputRoot, tempToken);
 
             foreach (var entry in manifest.Entries)
             {
@@ -462,6 +463,7 @@ public sealed class DecryptPipeline
 
             stage = OperationStage.Completed;
             Report();
+            CleanupPartFiles(outputRoot, tempToken);
             return new DecryptResult(
                 delivered,
                 manifest.Entries.Count(e => e.Type == EntryType.Directory),
@@ -682,6 +684,45 @@ public sealed class DecryptPipeline
                 break;
             }
             parent = next;
+        }
+    }
+
+    /// <summary>临时文件的过期时限：超过这个时间且能独占打开的 .part 视为上次被强杀的残留。</summary>
+    private static readonly TimeSpan StalePartAge = TimeSpan.FromHours(24);
+
+    /// <summary>
+    /// 清理输出目录里的临时文件，避免被强杀/断电后残留的 .part 永久堆积：
+    /// 1) 文件名带本次操作 token 的属于本操作，直接删除；
+    /// 2) 其它 .part 只在超过 <see cref="StalePartAge"/> 且能独占打开（说明没有实例在写）时删除。
+    /// 清理失败一律忽略，不影响解密结果。
+    /// </summary>
+    private static void CleanupPartFiles(string root, string token)
+    {
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(root, "*.part", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    if (!Path.GetFileName(file).Contains(token, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < StalePartAge)
+                        {
+                            continue; // 可能是其它实例正在写的文件
+                        }
+                        using var probe = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    }
+                    File.Delete(file);
+                }
+                catch
+                {
+                    // 被占用或无权限：留给下次运行
+                }
+            }
+        }
+        catch
+        {
+            // 目录不可枚举时放弃清理
         }
     }
 

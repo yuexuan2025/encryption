@@ -1,0 +1,21 @@
+# 构建输出
+dist/
+bin/
+obj/
+.nuget-packages/
+
+# 构建/调试中间产物
+*.pdb
+*.user
+*.log
+
+# 加密产物与临时文件（避免把密文或半成品提交进仓库）
+*.yuexuan
+*.part
+*.yx-bak
+
+# 编辑器与系统文件
+.vs/
+.idea/
+.DS_Store
+Thumbs.db

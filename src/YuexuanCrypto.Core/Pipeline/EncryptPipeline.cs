@@ -295,7 +295,10 @@ public sealed class EncryptPipeline
         {
             outputFull += FormatConstants.ContainerExtension;
         }
-        var partPath = outputFull + FormatConstants.PartExtension;
+        // 临时文件名带本次操作标识：两个实例写同一输出路径时互不干扰，
+        // 失败清理也只删自己的文件
+        var partToken = Guid.NewGuid().ToString("N")[..8];
+        var partPath = outputFull + "." + partToken + FormatConstants.PartExtension;
 
         var outDir = Path.GetDirectoryName(outputFull);
         if (!string.IsNullOrEmpty(outDir))
@@ -563,7 +566,9 @@ public sealed class EncryptPipeline
             }
 
             indexByPath[normalized] = result.Count;
-            result.Add(item with { RelativePath = normalized });
+            // 直接选中的符号链接文件要解析到最终目标：FileInfo.Length 取的是链接自身长度，
+            // 与实际读出的目标内容长度不一致，会被误判成“文件在加密过程中被修改”
+            result.Add(item.IsDirectory ? item with { RelativePath = normalized } : ResolveLinkSource(item, normalized));
         }
 
         var filePaths = new HashSet<string>(
@@ -590,6 +595,62 @@ public sealed class EncryptPipeline
         }
 
         return result;
+    }
+
+    /// <summary>把符号链接文件解析到最终目标，避免长度校验用错尺寸。</summary>
+    private static SourceItem ResolveLinkSource(SourceItem item, string normalized)
+    {
+        if (item.FullPath.Length == 0)
+        {
+            throw new CryptoException(CryptoErrorCode.InvalidArgument, $"缺少文件路径：{normalized}");
+        }
+
+        FileAttributes attributes;
+        try
+        {
+            attributes = File.GetAttributes(item.FullPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new CryptoException(
+                CryptoErrorCode.SourceUnavailable, $"无法访问文件：{item.FullPath}（{ex.Message}）", ex);
+        }
+
+        if ((attributes & FileAttributes.ReparsePoint) == 0)
+        {
+            return item with { RelativePath = normalized };
+        }
+
+        FileSystemInfo? target;
+        try
+        {
+            target = File.ResolveLinkTarget(item.FullPath, returnFinalTarget: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new CryptoException(
+                CryptoErrorCode.SourceUnavailable, $"无法解析符号链接：{item.FullPath}（{ex.Message}）", ex);
+        }
+
+        if (target is null)
+        {
+            // 其它类型的重解析点（如云端占位文件）：按普通文件处理
+            return item with { RelativePath = normalized };
+        }
+
+        if (target is DirectoryInfo)
+        {
+            throw new CryptoException(
+                CryptoErrorCode.InvalidArgument, $"符号链接指向的是文件夹，请改为选择该文件夹：{item.FullPath}");
+        }
+
+        if (!File.Exists(target.FullName))
+        {
+            throw new CryptoException(
+                CryptoErrorCode.SourceUnavailable, $"符号链接指向的文件不存在：{item.FullPath}");
+        }
+
+        return item with { RelativePath = normalized, FullPath = target.FullName };
     }
 
     private static string ParentOf(string relativePath)

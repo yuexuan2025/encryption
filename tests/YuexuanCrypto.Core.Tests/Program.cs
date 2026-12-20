@@ -64,6 +64,9 @@ public static class Program
         await RunAsync("KdfParams_DefaultsAccepted", () => { Test_KdfParams_DefaultsAccepted(); return Task.CompletedTask; });
         await RunAsync("Collect_SkipsReparsePoint", Test_Collect_SkipsReparsePoint);
         await RunAsync("Encrypt_TooManyEntries_Rejected", Test_Encrypt_TooManyEntries_Rejected);
+        await RunAsync("Encrypt_SymlinkFile_UsesTargetContent", Test_Encrypt_SymlinkFile_UsesTargetContent);
+        await RunAsync("Encrypt_ConcurrentSameOutput_NoPartClash", Test_Encrypt_ConcurrentSameOutput_NoPartClash);
+        await RunAsync("Decrypt_CleansStaleAndOwnParts", Test_Decrypt_CleansStaleAndOwnParts);
 
         Console.WriteLine(new string('-', 48));
         Console.WriteLine($"passed: {_passed}, failed: {_failed}");
@@ -1170,6 +1173,115 @@ public static class Program
 
             Assert(code == CryptoErrorCode.InvalidArgument, $"超过数量上限应被拒绝，实际 {code}");
             Assert(!File.Exists(outPath), "不得生成容器");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>直接选中符号链接文件：应按目标内容加密，不得误判为“文件被修改”。</summary>
+    private static async Task Test_Encrypt_SymlinkFile_UsesTargetContent()
+    {
+        var dir = TempDir();
+        try
+        {
+            var target = Path.Combine(dir, "target.txt");
+            const string content = "symlink-target-content";
+            await File.WriteAllTextAsync(target, content);
+            var link = Path.Combine(dir, "link.txt");
+            try
+            {
+                File.CreateSymbolicLink(link, target);
+            }
+            catch
+            {
+                return; // 无权限创建符号链接时跳过
+            }
+
+            Assert((File.GetAttributes(link) & FileAttributes.ReparsePoint) != 0, "测试环境应把符号链接标记为 ReparsePoint");
+
+            var items = SourceCollector.Collect([link], CancellationToken.None);
+            var outPath = Path.Combine(dir, "link.yuexuan");
+            await new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(items, "pw", null, outPath), null, CancellationToken.None);
+
+            var outDir = Path.Combine(dir, "out");
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(outPath, "pw", outDir), null, CancellationToken.None);
+            Assert(r.FileCount == 1, $"应解出 1 个文件，实际 {r.FileCount}");
+            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, "link.txt")) == content, "应还原链接指向的真实内容");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>两个实例并发写同一输出路径：临时文件互不干扰，最终容器完整。</summary>
+    private static async Task Test_Encrypt_ConcurrentSameOutput_NoPartClash()
+    {
+        var dir = TempDir();
+        try
+        {
+            var a = Path.Combine(dir, "a.txt");
+            var b = Path.Combine(dir, "b.txt");
+            await File.WriteAllTextAsync(a, "AAAA");
+            await File.WriteAllTextAsync(b, "BBBB");
+            var outPath = Path.Combine(dir, "same.yuexuan");
+
+            var taskA = new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(SourceCollector.Collect([a], CancellationToken.None), "pw", null, outPath),
+                null, CancellationToken.None);
+            var taskB = new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(SourceCollector.Collect([b], CancellationToken.None), "pw", null, outPath),
+                null, CancellationToken.None);
+            await Task.WhenAll(taskA, taskB);
+
+            Assert(Directory.GetFiles(dir, "*.part", SearchOption.AllDirectories).Length == 0, "不得留下 .part");
+            var outDir = Path.Combine(dir, "out");
+            await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(outPath, "pw", outDir, ConflictPolicy.Overwrite), null, CancellationToken.None);
+
+            var winner = File.Exists(Path.Combine(outDir, "a.txt")) ? "a.txt" : "b.txt";
+            var expected = winner == "a.txt" ? "AAAA" : "BBBB";
+            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, winner)) == expected, "最终容器应完整可解");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>解密：清理过期临时文件，但不得删除其它实例可能正在写的新鲜文件。</summary>
+    private static async Task Test_Decrypt_CleansStaleAndOwnParts()
+    {
+        var dir = TempDir();
+        try
+        {
+            var src = Path.Combine(dir, "s.txt");
+            await File.WriteAllTextAsync(src, "data");
+            var container = Path.Combine(dir, "c.yuexuan");
+            await new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(SourceCollector.Collect([src], CancellationToken.None), "pw", null, container),
+                null, CancellationToken.None);
+
+            var outDir = Path.Combine(dir, "out");
+            Directory.CreateDirectory(outDir);
+
+            var stale = Path.Combine(outDir, "old.txt.abc12345-1.part");
+            await File.WriteAllTextAsync(stale, "stale");
+            File.SetLastWriteTimeUtc(stale, DateTime.UtcNow.AddHours(-48));
+
+            var fresh = Path.Combine(outDir, "busy.txt.def67890-2.part");
+            await File.WriteAllTextAsync(fresh, "busy");
+
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(container, "pw", outDir), null, CancellationToken.None);
+
+            Assert(!File.Exists(stale), "过期残留应被清理");
+            Assert(File.Exists(fresh), "新鲜临时文件不得误删");
+            Assert(r.FileCount == 1, "应正常解出");
         }
         finally
         {
