@@ -19,3 +19,13 @@ obj/
 .idea/
 .DS_Store
 Thumbs.db
+
+# 测试结果、归档与本地密钥
+TestResults/
+*.trx
+*.zip
+*.bak
+*.tmp
+.env
+*.keystore
+*.jks
