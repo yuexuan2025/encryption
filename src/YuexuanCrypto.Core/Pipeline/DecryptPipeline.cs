@@ -206,6 +206,10 @@ public sealed class DecryptPipeline
             bytesTotal = 0;
             foreach (var entry in manifest.Entries)
             {
+                if (entry is null)
+                {
+                    throw new CryptoException(CryptoErrorCode.Corrupted, "容器头中的文件清单包含空条目。");
+                }
                 if (entry.Type != EntryType.File)
                 {
                     continue;
@@ -260,7 +264,7 @@ public sealed class DecryptPipeline
             ulong chunkIndex = 0;
             plainBuf = new byte[FormatConstants.ChunkPlainSize];
             chunkBuf = new byte[ChunkCipher.CipherSize(FormatConstants.ChunkPlainSize)];
-            CleanupPartFiles(outputRoot, tempToken);
+            EncryptPipeline.CleanupPartFiles(outputRoot, tempToken);
 
             foreach (var entry in manifest.Entries)
             {
@@ -346,8 +350,11 @@ public sealed class DecryptPipeline
                 }
 
                 Report(entry.Path);
-                // 临时名带本次操作标识与序号，避免容器内重名时互相覆盖、也避免与其它实例同名冲突
-                var partPath = targetPath + "." + tempToken + "-" + (++partSerial) + FormatConstants.PartExtension;
+                // 临时名带专用前缀 + 本次操作标识 + 序号：避免容器内重名互相覆盖，
+                // 也让清理逻辑只认自己的文件（用户自己的 *.part 不会被误删）
+                var partPath = Path.Combine(
+                    Path.GetDirectoryName(targetPath) ?? outputRoot,
+                    FormatConstants.PartPrefix + tempToken + "-" + (++partSerial) + FormatConstants.PartExtension);
                 tempOutputs.Add(partPath);
                 long remaining = entry.Size;
                 try
@@ -446,45 +453,17 @@ public sealed class DecryptPipeline
                         continue;
                     }
 
-                    string? backup = null;
-                    if (File.Exists(dest))
+                    var backup = dest + "." + tempToken + ".yx-bak";
+                    var warning = TryCommitFile(part, dest, backup, entryPath);
+                    if (warning is null)
                     {
-                        backup = dest + "." + tempToken + ".yx-bak";
-                        TryDelete(backup);
-                        try
-                        {
-                            // 原子替换：目标与备份在同一次调用里完成交换，
-                            // 不会出现「dest 已消失、只剩备份名」的断电窗口
-                            File.Replace(part, dest, backup, ignoreMetadataErrors: true);
-                        }
-                        catch (Exception ex) when (ex is PlatformNotSupportedException
-                                                       or IOException or UnauthorizedAccessException)
-                        {
-                            // 文件系统不支持原子替换（部分网络盘/FAT）时回退到两次改名
-                            File.Move(dest, backup);
-                            try
-                            {
-                                File.Move(part, dest, overwrite: true);
-                            }
-                            catch
-                            {
-                                // 只回滚这一个文件：把备份放回原位
-                                if (File.Exists(backup) && !File.Exists(dest))
-                                {
-                                    File.Move(backup, dest);
-                                }
-                                throw;
-                            }
-                        }
-
-                        TryDelete(backup);
-                    }
-                    else
-                    {
-                        File.Move(part, dest, overwrite: true);
+                        delivered++;
+                        continue;
                     }
 
-                    delivered++;
+                    TryDelete(part);
+                    skipped++;
+                    warnings.Add(warning);
                 }
                 catch (Exception ex)
                 {
@@ -496,7 +475,7 @@ public sealed class DecryptPipeline
 
             stage = OperationStage.Completed;
             Report();
-            CleanupPartFiles(outputRoot, tempToken);
+            EncryptPipeline.CleanupPartFiles(outputRoot, tempToken);
             return new DecryptResult(
                 delivered,
                 manifest.Entries.Count(e => e.Type == EntryType.Directory),
@@ -720,101 +699,91 @@ public sealed class DecryptPipeline
         }
     }
 
-    /// <summary>临时文件的过期时限：超过这个时间且能独占打开的 .part 视为上次被强杀的残留。</summary>
-    private static readonly TimeSpan StalePartAge = TimeSpan.FromHours(24);
-
     /// <summary>
-    /// 清理输出目录里的临时文件，避免被强杀/断电后残留的 .part 永久堆积。
-    /// 只处理本程序命名的临时文件（<c>名字.8位十六进制-序号.part</c>），
-    /// 用户自己的 movie.mp4.part 之类文件一律不动：
-    /// 1) 文件名带本次操作 token 的属于本操作，直接删除；
-    /// 2) 其它本程序临时文件只在超过 <see cref="StalePartAge"/> 且能独占打开（说明没有实例在写）时删除。
-    /// 清理失败一律忽略，不影响解密结果。
+    /// 把临时文件提交到最终路径：成功返回 null；
+    /// 失败时尽量把原文件放回可见位置，并返回给用户看的告警文案
+    /// （若连回滚都失败，文案会包含备份文件名，绝不静默把原文藏起来）。
     /// </summary>
-    private static void CleanupPartFiles(string root, string token)
+    internal static string? TryCommitFile(string part, string dest, string backup, string entryPath)
     {
+        if (!File.Exists(dest))
+        {
+            File.Move(part, dest, overwrite: true);
+            return null;
+        }
+
+        TryDelete(backup);
         try
         {
-            foreach (var file in Directory.EnumerateFiles(root, "*.part", SearchOption.AllDirectories))
-            {
-                try
-                {
-                    var name = Path.GetFileName(file);
-                    if (!IsOwnPartName(name))
-                    {
-                        continue; // 不是本程序生成的临时文件
-                    }
+            // 原子替换：目标与备份在同一次调用里完成交换，
+            // 不会出现「dest 已消失、只剩备份名」的断电窗口
+            File.Replace(part, dest, backup, ignoreMetadataErrors: true);
+            TryDelete(backup);
+            return null;
+        }
+        catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
+        {
+            // 文件系统不支持原子替换（部分网络盘/FAT）时回退到两次改名
+        }
 
-                    if (!name.Contains(token, StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < StalePartAge)
-                        {
-                            continue; // 可能是其它实例正在写的文件
-                        }
-                        using var probe = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-                    }
-                    File.Delete(file);
-                }
-                catch
-                {
-                    // 被占用或无权限：留给下次运行
-                }
+        try
+        {
+            File.Move(dest, backup);
+        }
+        catch (Exception ex)
+        {
+            // 还没动到原文件：它仍在原位，直接跳过
+            return $"写入目标失败，已跳过：{entryPath}（{ex.Message}）";
+        }
+
+        try
+        {
+            File.Move(part, dest, overwrite: true);
+            TryDelete(backup);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            // 回滚：把原文放回可见位置，不能让它以 .yx-bak 的名字消失
+            if (TryRestoreOriginal(backup, dest))
+            {
+                return $"写入目标失败，已跳过：{entryPath}（{ex.Message}）";
             }
+            return OriginalNotRestoredWarning(entryPath, backup);
+        }
+    }
+
+    /// <summary>把备份文件放回目标位置；返回是否成功（失败时调用方必须明确告知用户备份名）。</summary>
+    internal static bool TryRestoreOriginal(string backup, string dest)
+    {
+        if (!File.Exists(backup))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (File.Exists(dest))
+            {
+                // 目标可能已被写成半截文件，用一次原子替换把原文换回来
+                File.Replace(backup, dest, null, ignoreMetadataErrors: true);
+            }
+            else
+            {
+                File.Move(backup, dest);
+            }
+            return true;
         }
         catch
         {
-            // 目录不可枚举时放弃清理
+            return false;
         }
     }
 
-    /// <summary>
-    /// 判断文件名是否符合本模块的临时文件命名：<c>名字.8位十六进制-序号.part</c>。
-    /// 用来把清理范围限制在自己写出的文件上，避免误删用户自己的 *.part 文件。
-    /// </summary>
-    private static bool IsOwnPartName(string fileName)
-    {
-        if (!fileName.EndsWith(FormatConstants.PartExtension, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        var stem = fileName[..^FormatConstants.PartExtension.Length];
-        var dot = stem.LastIndexOf('.');
-        if (dot < 0 || dot == stem.Length - 1)
-        {
-            return false;
-        }
-
-        var suffix = stem[(dot + 1)..];
-        var dash = suffix.IndexOf('-');
-        if (dash != 8)
-        {
-            return false;
-        }
-
-        for (var i = 0; i < 8; i++)
-        {
-            if (!char.IsAsciiHexDigit(suffix[i]))
-            {
-                return false;
-            }
-        }
-
-        var serial = suffix[(dash + 1)..];
-        if (serial.Length == 0)
-        {
-            return false;
-        }
-        foreach (var c in serial)
-        {
-            if (!char.IsAsciiDigit(c))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+    /// <summary>连回滚都失败时的告警文案：必须点明原文存放的备份文件名。</summary>
+    internal static string OriginalNotRestoredWarning(string entryPath, string backup) =>
+        $"写入失败且原文件未能自动恢复：{entryPath} 的原文已改名保存在 {Path.GetFileName(backup)}，" +
+        "请手动改回原名后再试。";
 
     private static string MakeUniquePath(
         string path,

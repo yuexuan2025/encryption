@@ -35,7 +35,11 @@ public static class PathGuard
             }
         }
 
-        s = s.Trim();
+        // 开头的空白同样不能静默 Trim 掉：那会让容器内路径与用户选择的路径不一致
+        if (char.IsWhiteSpace(s[0]))
+        {
+            return false;
+        }
         while (s.StartsWith("./", StringComparison.Ordinal))
         {
             s = s[2..];
@@ -53,22 +57,27 @@ public static class PathGuard
         var parts = new List<string>();
         foreach (var raw in s.Split('/', StringSplitOptions.RemoveEmptyEntries))
         {
-            var part = raw.Trim();
-            if (part is "." or "..")
+            // 段首/段尾的空白不能被静默 Trim 掉：那会把 "a /b.txt" 悄悄改成 "a/b.txt"，
+            // 容器里的路径与用户选择的路径对不上，Windows 也会剥掉尾部空格
+            if (char.IsWhiteSpace(raw[0]) || char.IsWhiteSpace(raw[^1]))
             {
                 return false;
             }
-            if (part.EndsWith(' ') || part.EndsWith('.'))
+            if (raw is "." or "..")
             {
-                // Windows 会剥离尾部空格/点，这里直接拒绝以保证往返一致
                 return false;
             }
-            var nameNoExt = part.Contains('.') ? part[..part.IndexOf('.')] : part;
+            if (raw.EndsWith('.'))
+            {
+                // Windows 会剥离尾部点，这里直接拒绝以保证往返一致
+                return false;
+            }
+            var nameNoExt = raw.Contains('.') ? raw[..raw.IndexOf('.')] : raw;
             if (ReservedNames.Contains(nameNoExt))
             {
                 return false;
             }
-            parts.Add(part);
+            parts.Add(raw);
         }
 
         if (parts.Count == 0)

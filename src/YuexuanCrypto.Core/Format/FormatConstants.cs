@@ -51,4 +51,10 @@ public static class FormatConstants
 
     public const string PartExtension = ".part";
     public const string ContainerExtension = ".yuexuan";
+
+    /// <summary>
+    /// 本程序临时文件的专用前缀。清理只认这个前缀，
+    /// 用户自己的 <c>report.20240101-1.part</c> 之类文件永远不会被当成本程序临时文件。
+    /// </summary>
+    public const string PartPrefix = ".yxpart-";
 }

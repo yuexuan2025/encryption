@@ -647,6 +647,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     private async Task RunEncryptAsync()
     {
+        // 加密与解密互斥：命令只按 IsIdle 判定，双击或两侧几乎同时触发时必须挡住第二次
+        if (IsBusy)
+        {
+            return;
+        }
+
         if (EncryptItems.Count == 0)
         {
             MessageBox.Show("请先添加要加密的文件或文件夹。", "文件加密", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -788,6 +794,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     private async Task RunDecryptAsync()
     {
+        // 加密与解密互斥：命令只按 IsIdle 判定，双击或两侧几乎同时触发时必须挡住第二次
+        if (IsBusy)
+        {
+            return;
+        }
+
         if (string.IsNullOrEmpty(DecContainerPath) || !File.Exists(DecContainerPath))
         {
             MessageBox.Show("请选择有效的 .yuexuan 加密文件。", "文件加密", MessageBoxButton.OK, MessageBoxImage.Information);

@@ -311,10 +311,10 @@ public sealed class EncryptPipeline
         // 源文件一旦被密文替换就无法恢复。目录加密收集出的文件同样参与比较。
         EnsureOutputIsSeparate(outputFull, items);
 
-        // 临时文件名带本次操作标识：两个实例写同一输出路径时互不干扰，
-        // 失败清理也只删自己的文件
+        // 临时文件名带本次操作标识与专用前缀：两个实例写同一输出路径时互不干扰，
+        // 失败清理也只删自己的文件，不会碰到用户自己的 *.part
         var partToken = Guid.NewGuid().ToString("N")[..8];
-        var partPath = outputFull + "." + partToken + FormatConstants.PartExtension;
+        var partPath = "";
 
         long totalBytes = 0;
         var sizeByPath = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
@@ -361,6 +361,10 @@ public sealed class EncryptPipeline
                 throw new CryptoException(CryptoErrorCode.IoError, $"无法创建输出目录：{outDir}（{ex.Message}）", ex);
             }
         }
+
+        partPath = Path.Combine(outDir ?? ".", FormatConstants.PartPrefix + partToken + FormatConstants.PartExtension);
+        // 同一套命名规则的残留清理：只处理专用前缀的旧临时文件，用户自己的 *.part 一律不动
+        CleanupPartFiles(outDir, ownToken: null, recursive: false);
 
         var sw = Stopwatch.StartNew();
         long bytesDone = 0;
@@ -805,6 +809,70 @@ public sealed class EncryptPipeline
     {
         var kind = item.IsDirectory ? "文件夹" : "文件";
         return item.FullPath.Length == 0 ? kind : $"{kind} {item.FullPath}";
+    }
+
+    /// <summary>临时文件的过期时限：超过这个时间且能独占打开的 .part 视为上次被强杀的残留。</summary>
+    private static readonly TimeSpan StalePartAge = TimeSpan.FromHours(24);
+
+    /// <summary>文件名是否符合本程序的临时文件命名（专用前缀 + .part 后缀）。</summary>
+    internal static bool IsOwnPartName(string fileName) =>
+        fileName.StartsWith(FormatConstants.PartPrefix, StringComparison.OrdinalIgnoreCase)
+        && fileName.EndsWith(FormatConstants.PartExtension, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 清理本程序自己写出的临时文件：
+    /// 1) 文件名带本次操作 token 的属于本操作，直接删除；
+    /// 2) 其它本程序临时文件只在超过 <see cref="StalePartAge"/> 且能独占打开时删除。
+    /// 用户自己的 *.part（如 <c>report.20240101-1.part</c>）不匹配专用前缀，永远不动。
+    /// </summary>
+    internal static void CleanupPartFiles(string? root, string? ownToken, bool recursive = true)
+    {
+        if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
+        {
+            return;
+        }
+
+        try
+        {
+            var option = recursive ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
+            foreach (var file in Directory.EnumerateFiles(root, "*" + FormatConstants.PartExtension, option))
+            {
+                try
+                {
+                    var name = Path.GetFileName(file);
+                    if (!IsOwnPartName(name))
+                    {
+                        continue;
+                    }
+
+                    if (ownToken is not null && name.Contains(ownToken, StringComparison.OrdinalIgnoreCase))
+                    {
+                        File.Delete(file);
+                        continue;
+                    }
+
+                    if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < StalePartAge)
+                    {
+                        continue; // 可能是其它实例正在写的文件
+                    }
+
+                    // 能独占打开才说明没有实例在写；先释放句柄再删除
+                    // （Windows 下持有句柄的文件无法删除）
+                    using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    {
+                    }
+                    File.Delete(file);
+                }
+                catch
+                {
+                    // 被占用或无权限：留给下次运行
+                }
+            }
+        }
+        catch
+        {
+            // 目录不可枚举时放弃清理
+        }
     }
 
     private static void TryDelete(FileStream? fs, string partPath)
