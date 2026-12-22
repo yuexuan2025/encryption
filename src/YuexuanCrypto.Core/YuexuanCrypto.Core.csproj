@@ -26,6 +26,11 @@
     </Reference>
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- 允许测试项目直接验证内部计算（如容器体积估算），不改变运行时行为 -->
+    <InternalsVisibleTo Include="YuexuanCrypto.Core.Tests" />
+  </ItemGroup>
+
   <Target Name="CopyArgon2Deps" AfterTargets="Build">
     <Copy SourceFiles="..\..\lib\Isopoh.Cryptography.Argon2.dll;..\..\lib\Isopoh.Cryptography.Blake2b.dll;..\..\lib\Isopoh.Cryptography.SecureArray.dll"
           DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" />
