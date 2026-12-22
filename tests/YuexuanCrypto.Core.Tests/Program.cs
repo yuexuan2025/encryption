@@ -68,6 +68,15 @@ public static class Program
         await RunAsync("Encrypt_ConcurrentSameOutput_NoPartClash", Test_Encrypt_ConcurrentSameOutput_NoPartClash);
         await RunAsync("Decrypt_CleansStaleAndOwnParts", Test_Decrypt_CleansStaleAndOwnParts);
 
+        // 输出路径不得覆盖源文件、临时文件清理不得误伤用户文件、损坏清单与 v1 旧格式兼容
+        await RunAsync("Encrypt_OutputEqualsSource_Rejected", Test_Encrypt_OutputEqualsSource_Rejected);
+        await RunAsync("Encrypt_DirOutputEqualsSource_Rejected", Test_Encrypt_DirOutputEqualsSource_Rejected);
+        await RunAsync("Decrypt_KeepsForeignPartFiles", Test_Decrypt_KeepsForeignPartFiles);
+        await RunAsync("Decrypt_NullEntries_IsCorrupted", Test_Decrypt_NullEntries_IsCorrupted);
+        await RunAsync("PathGuard_RejectsEdgeSpaces", () => { Test_PathGuard_RejectsEdgeSpaces(); return Task.CompletedTask; });
+        await RunAsync("Decrypt_V1_LegacyPbkdf2_RoundTrip", Test_Decrypt_V1_LegacyPbkdf2_RoundTrip);
+        await RunAsync("Validation_NoOutputDirOnReject", Test_Validation_NoOutputDirOnReject);
+
         Console.WriteLine(new string('-', 48));
         Console.WriteLine($"passed: {_passed}, failed: {_failed}");
         foreach (var f in Failures)
@@ -1289,6 +1298,226 @@ public static class Program
         }
     }
 
+    /// <summary>输出路径与源文件相同时必须拒绝：否则 File.Move 会用密文覆盖掉唯一的明文。</summary>
+    private static async Task Test_Encrypt_OutputEqualsSource_Rejected()
+    {
+        var dir = TempDir();
+        try
+        {
+            // 源文件本身带 .yuexuan 后缀，输出路径才会被原样取用
+            var src = Path.Combine(dir, "keep.yuexuan");
+            const string content = "plaintext-must-survive";
+            await File.WriteAllTextAsync(src, content);
+            var items = SourceCollector.Collect([src], CancellationToken.None);
+
+            var code = await EncryptErrorCodeAsync(items, src);
+            Assert(code == CryptoErrorCode.InvalidArgument, $"输出与源文件相同应被拒绝，实际 {code}");
+            Assert(await File.ReadAllTextAsync(src) == content, "源文件不得被覆盖");
+            Assert(Directory.GetFiles(dir, "*.part", SearchOption.AllDirectories).Length == 0, "不得留下 .part");
+            Assert(Directory.GetDirectories(dir).Length == 0, "被拒绝时不得创建输出目录");
+
+            // Windows 路径大小写不敏感，只改大小写同样是同一个文件
+            if (OperatingSystem.IsWindows())
+            {
+                var upper = Path.Combine(dir, "KEEP.YUEXUAN");
+                code = await EncryptErrorCodeAsync(items, upper);
+                Assert(code == CryptoErrorCode.InvalidArgument, $"仅大小写不同的输出路径也应被拒绝，实际 {code}");
+                Assert(await File.ReadAllTextAsync(src) == content, "源文件不得被覆盖");
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>目录加密时，输出路径落在被加密目录内的某个文件上，同样必须拒绝。</summary>
+    private static async Task Test_Encrypt_DirOutputEqualsSource_Rejected()
+    {
+        var dir = TempDir();
+        try
+        {
+            var root = Path.Combine(dir, "pack");
+            Directory.CreateDirectory(root);
+            var inner = Path.Combine(root, "inner.yuexuan");
+            const string content = "inner-plaintext";
+            await File.WriteAllTextAsync(inner, content);
+            await File.WriteAllTextAsync(Path.Combine(root, "other.txt"), "other");
+
+            var items = SourceCollector.Collect([root], CancellationToken.None);
+            var code = await EncryptErrorCodeAsync(items, inner);
+            Assert(code == CryptoErrorCode.InvalidArgument, $"目录加密时输出落在源文件上应被拒绝，实际 {code}");
+            Assert(await File.ReadAllTextAsync(inner) == content, "源文件不得被覆盖");
+            Assert(File.Exists(Path.Combine(root, "other.txt")), "其它源文件不得受影响");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>只清理本程序命名的临时文件：用户自己的 *.part 必须原样保留（含子目录）。</summary>
+    private static async Task Test_Decrypt_KeepsForeignPartFiles()
+    {
+        var dir = TempDir();
+        try
+        {
+            var src = Path.Combine(dir, "s.txt");
+            await File.WriteAllTextAsync(src, "payload");
+            var container = Path.Combine(dir, "c.yuexuan");
+            await new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(SourceCollector.Collect([src], CancellationToken.None), "pw", null, container),
+                null, CancellationToken.None);
+
+            var outDir = Path.Combine(dir, "out");
+            var subDir = Path.Combine(outDir, "sub");
+            Directory.CreateDirectory(subDir);
+
+            var moviePart = Path.Combine(outDir, "movie.mp4.part");
+            var otherPart = Path.Combine(subDir, "other.part");
+            await File.WriteAllTextAsync(moviePart, "user-file-1");
+            await File.WriteAllTextAsync(otherPart, "user-file-2");
+            // 置为陈旧时间：旧实现会把它们当作残留删掉
+            var stale = DateTime.UtcNow.AddHours(-48);
+            File.SetLastWriteTimeUtc(moviePart, stale);
+            File.SetLastWriteTimeUtc(otherPart, stale);
+
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(container, "pw", outDir), null, CancellationToken.None);
+
+            Assert(r.FileCount == 1, $"应正常解出 1 个文件，实际 {r.FileCount}");
+            Assert(File.Exists(moviePart), "输出目录里的 movie.mp4.part 不得被删除");
+            Assert(await File.ReadAllTextAsync(moviePart) == "user-file-1", "movie.mp4.part 内容不得变化");
+            Assert(File.Exists(otherPart), "子目录里的 other.part 不得被删除");
+            Assert(await File.ReadAllTextAsync(otherPart) == "user-file-2", "other.part 内容不得变化");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>清单 entries 为 null 属于损坏容器，必须报 Corrupted 而不是空引用异常。</summary>
+    private static async Task Test_Decrypt_NullEntries_IsCorrupted()
+    {
+        var dir = TempDir();
+        try
+        {
+            var container = Path.Combine(dir, "null-entries.yuexuan");
+            await BuildContainerWithJsonAsync(container, "pw", "{\"v\":1,\"entries\":null}");
+
+            var code = await DecryptErrorCodeAsync(container, Path.Combine(dir, "out"));
+            Assert(code == CryptoErrorCode.Corrupted, $"entries 为 null 应报损坏，实际 {code}");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>尾部空格与不可见空格在 Trim 之前就要拒绝，不能被静默吃掉。</summary>
+    private static void Test_PathGuard_RejectsEdgeSpaces()
+    {
+        Assert(!PathGuard.TryNormalizeRelative("a/b.txt ", out _), "尾部空格应拒绝");
+        Assert(!PathGuard.TryNormalizeRelative("a/b.txt\t", out _), "尾部制表符应拒绝");
+        Assert(!PathGuard.TryNormalizeRelative("a/b.txt\u00A0", out _), "尾部不间断空格应拒绝");
+        Assert(!PathGuard.TryNormalizeRelative("a/b.txt\uFEFF", out _), "尾部 BOM 应拒绝");
+        Assert(!PathGuard.TryNormalizeRelative("a/b\u200B.txt", out _), "零宽空格应拒绝");
+        Assert(!PathGuard.TryNormalizeRelative("a\u3000b/c.txt", out _), "全角空格应拒绝");
+        Assert(PathGuard.TryNormalizeRelative("a/b.txt", out var ok) && ok == "a/b.txt", "正常路径仍应通过");
+        Assert(PathGuard.TryNormalizeRelative("中文/空 格.txt", out var ok2) && ok2 == "中文/空 格.txt", "内部普通空格仍应通过");
+    }
+
+    /// <summary>v1 旧格式（PBKDF2 600k + 未使用的 headerNonce）必须仍能解出。</summary>
+    private static async Task Test_Decrypt_V1_LegacyPbkdf2_RoundTrip()
+    {
+        var dir = TempDir();
+        try
+        {
+            var container = Path.Combine(dir, "v1.yuexuan");
+            await BuildV1ContainerAsync(container, "legacy-pw",
+                new CraftEntry("old.txt", EntryType.File, Encoding.UTF8.GetBytes("v1-content")),
+                new CraftEntry("empty", EntryType.Directory, []));
+
+            var outDir = Path.Combine(dir, "out");
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(container, "legacy-pw", outDir), null, CancellationToken.None);
+            Assert(r.FileCount == 1, $"v1 容器应解出 1 个文件，实际 {r.FileCount}");
+            Assert(r.DirectoryCount == 1, $"v1 容器应还原 1 个目录，实际 {r.DirectoryCount}");
+            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, "old.txt")) == "v1-content", "v1 文件内容");
+            Assert(Directory.Exists(Path.Combine(outDir, "empty")), "v1 空目录应还原");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>参数/密码校验失败时不得创建输出目录。</summary>
+    private static async Task Test_Validation_NoOutputDirOnReject()
+    {
+        var dir = TempDir();
+        try
+        {
+            var src = Path.Combine(dir, "s.txt");
+            await File.WriteAllTextAsync(src, "x");
+            var items = SourceCollector.Collect([src], CancellationToken.None);
+
+            // 加密：密码为空，输出目录不应被创建
+            var encOutDir = Path.Combine(dir, "enc-out");
+            var code = CryptoErrorCode.None;
+            try
+            {
+                await new EncryptPipeline().EncryptAsync(
+                    new EncryptRequest(items, "", null, Path.Combine(encOutDir, "a.yuexuan")),
+                    null, CancellationToken.None);
+            }
+            catch (CryptoException ex)
+            {
+                code = ex.Code;
+            }
+            Assert(code == CryptoErrorCode.InvalidArgument, $"空密码应被拒绝，实际 {code}");
+            Assert(!Directory.Exists(encOutDir), "空密码时不得创建输出目录");
+
+            // 解密：密码错误，输出目录不应被创建
+            var container = Path.Combine(dir, "c.yuexuan");
+            await new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(items, "right-pw", null, container), null, CancellationToken.None);
+
+            var decOutDir = Path.Combine(dir, "dec-out");
+            var decCode = CryptoErrorCode.None;
+            try
+            {
+                await new DecryptPipeline().DecryptAsync(
+                    new DecryptRequest(container, "wrong-pw", decOutDir), null, CancellationToken.None);
+            }
+            catch (CryptoException ex)
+            {
+                decCode = ex.Code;
+            }
+            Assert(decCode == CryptoErrorCode.WrongPassword, $"密码错误应报 WrongPassword，实际 {decCode}");
+            Assert(!Directory.Exists(decOutDir), "密码错误时不得创建输出目录");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    private static async Task<CryptoErrorCode> EncryptErrorCodeAsync(List<SourceItem> items, string outputPath)
+    {
+        try
+        {
+            await new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(items, "pw", null, outputPath), null, CancellationToken.None);
+            return CryptoErrorCode.None;
+        }
+        catch (CryptoException ex)
+        {
+            return ex.Code;
+        }
+    }
+
     private static async Task<CryptoErrorCode> DecryptErrorCodeAsync(string container, string outDir)
     {
         try
@@ -1334,38 +1563,70 @@ public static class Program
     /// 用核心原语手工拼容器（与 EncryptPipeline 的写出布局一致），
     /// 用于构造界面已经拦不住、但历史文件里可能存在的异常 manifest。
     /// </summary>
-    private static async Task BuildContainerAsync(string path, string password, params CraftEntry[] entries)
-    {
-        var manifest = new Manifest();
-        foreach (var e in entries)
-        {
-            manifest.Entries.Add(new ManifestEntry
-            {
-                Type = e.Type,
-                Path = e.Path,
-                Size = e.Type == EntryType.File ? e.Content.Length : 0
-            });
-        }
+    private static Task BuildContainerAsync(string path, string password, params CraftEntry[] entries)
+        => BuildContainerCoreAsync(path, password, FormatConstants.Version, KdfParams.DefaultArgon2id, entries, null);
 
+    /// <summary>按 v1 旧头布局构造容器：PBKDF2 600k，wrappedKey 后带 12 字节未使用的 headerNonce。</summary>
+    private static Task BuildV1ContainerAsync(string path, string password, params CraftEntry[] entries)
+        => BuildContainerCoreAsync(path, password, FormatConstants.VersionV1, KdfParams.LegacyPbkdf2, entries, null);
+
+    /// <summary>用任意清单 JSON 构造容器，用于模拟界面拦不住、历史文件里可能出现的异常清单。</summary>
+    private static Task BuildContainerWithJsonAsync(string path, string password, string manifestJson)
+        => BuildContainerCoreAsync(path, password, FormatConstants.Version, KdfParams.DefaultArgon2id, [], manifestJson);
+
+    private static async Task BuildContainerCoreAsync(
+        string path,
+        string password,
+        ushort version,
+        KdfParams kdf,
+        CraftEntry[] entries,
+        string? rawManifestJson)
+    {
         var salt = new byte[FormatConstants.SaltSize];
         RandomNumberGenerator.Fill(salt);
-        var kdf = KdfParams.DefaultArgon2id;
         var keys = KeyDerivation.CreateForEncryption(Encoding.UTF8.GetBytes(password), salt, kdf);
         try
         {
-            var headerBlob = HeaderCipher.EncryptManifest(manifest, keys.HeaderKey);
-            var wrappedKey = KeyDerivation.WrapFileKey(keys.WrapKey, keys.FileKey, salt, FormatConstants.Version);
+            byte[] headerBlob;
+            if (rawManifestJson is null)
+            {
+                var manifest = new Manifest();
+                foreach (var e in entries)
+                {
+                    manifest.Entries.Add(new ManifestEntry
+                    {
+                        Type = e.Type,
+                        Path = e.Path,
+                        Size = e.Type == EntryType.File ? e.Content.Length : 0
+                    });
+                }
+                headerBlob = HeaderCipher.EncryptManifest(manifest, keys.HeaderKey);
+            }
+            else
+            {
+                headerBlob = EncryptHeaderJson(Encoding.UTF8.GetBytes(rawManifestJson), keys.HeaderKey);
+            }
+
+            var wrappedKey = KeyDerivation.WrapFileKey(keys.WrapKey, keys.FileKey, salt, version);
             var hintBlob = HintStore.Encode(null);
 
             await using var fs = new FileStream(path, FileMode.Create, FileAccess.Write);
             await fs.WriteAsync(FormatConstants.Magic);
-            await fs.WriteAsync(BitConverter.GetBytes(FormatConstants.Version));
+            await fs.WriteAsync(BitConverter.GetBytes(version));
             await fs.WriteAsync(salt);
-            fs.WriteByte(kdf.Algorithm);
-            await fs.WriteAsync(BitConverter.GetBytes((uint)kdf.MemoryKb));
-            await fs.WriteAsync(BitConverter.GetBytes((uint)kdf.Iterations));
-            fs.WriteByte((byte)kdf.Parallelism);
+            if (version != FormatConstants.VersionV1)
+            {
+                fs.WriteByte(kdf.Algorithm);
+                await fs.WriteAsync(BitConverter.GetBytes((uint)kdf.MemoryKb));
+                await fs.WriteAsync(BitConverter.GetBytes((uint)kdf.Iterations));
+                fs.WriteByte((byte)kdf.Parallelism);
+            }
             await fs.WriteAsync(wrappedKey);
+            if (version == FormatConstants.VersionV1)
+            {
+                // v1 的 headerNonce 未被使用，解密侧会跳过
+                await fs.WriteAsync(new byte[FormatConstants.NonceSize]);
+            }
             await fs.WriteAsync(BitConverter.GetBytes((uint)headerBlob.Length));
             await fs.WriteAsync(headerBlob);
             await fs.WriteAsync(BitConverter.GetBytes((uint)hintBlob.Length));
@@ -1396,6 +1657,23 @@ public static class Program
         {
             keys.Zero();
         }
+    }
+
+    /// <summary>按 HeaderCipher 的布局加密任意清单 JSON（nonce||ct||tag，AAD 为魔数）。</summary>
+    private static byte[] EncryptHeaderJson(byte[] json, byte[] headerKey)
+    {
+        var nonce = new byte[FormatConstants.NonceSize];
+        RandomNumberGenerator.Fill(nonce);
+        var output = new byte[nonce.Length + json.Length + FormatConstants.TagSize];
+        nonce.CopyTo(output, 0);
+        using var gcm = new AesGcm(headerKey, FormatConstants.TagSize);
+        gcm.Encrypt(
+            nonce,
+            json,
+            output.AsSpan(nonce.Length, json.Length),
+            output.AsSpan(nonce.Length + json.Length, FormatConstants.TagSize),
+            FormatConstants.Magic);
+        return output;
     }
 
     private static async Task<ulong> AppendFileChunksAsync(

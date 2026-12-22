@@ -295,16 +295,14 @@ public sealed class EncryptPipeline
         {
             outputFull += FormatConstants.ContainerExtension;
         }
+        // 输出容器不能与任何输入文件重合：最终 File.Move 会直接覆盖源文件，
+        // 源文件一旦被密文替换就无法恢复。目录加密收集出的文件同样参与比较。
+        EnsureOutputIsSeparate(outputFull, items);
+
         // 临时文件名带本次操作标识：两个实例写同一输出路径时互不干扰，
         // 失败清理也只删自己的文件
         var partToken = Guid.NewGuid().ToString("N")[..8];
         var partPath = outputFull + "." + partToken + FormatConstants.PartExtension;
-
-        var outDir = Path.GetDirectoryName(outputFull);
-        if (!string.IsNullOrEmpty(outDir))
-        {
-            Directory.CreateDirectory(outDir);
-        }
 
         long totalBytes = 0;
         var sizeByPath = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
@@ -334,6 +332,21 @@ public sealed class EncryptPipeline
         catch
         {
             // 无法检测时继续，写入失败会报 IoError
+        }
+
+        // 参数、密码与路径冲突全部校验通过后再创建输出目录，
+        // 被拒绝的请求不会在磁盘上留下空目录
+        var outDir = Path.GetDirectoryName(outputFull);
+        if (!string.IsNullOrEmpty(outDir))
+        {
+            try
+            {
+                Directory.CreateDirectory(outDir);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                throw new CryptoException(CryptoErrorCode.IoError, $"无法创建输出目录：{outDir}（{ex.Message}）", ex);
+            }
         }
 
         var sw = Stopwatch.StartNew();
@@ -467,7 +480,8 @@ public sealed class EncryptPipeline
             stage = OperationStage.Finalizing;
             Report();
 
-            // Footer: total_chunks + stream_mac（MAC 覆盖 wrappedKey|header|hint|chunks；KDF 参数经 AAD/salt 绑定）
+            // Footer: total_chunks + stream_mac（MAC 覆盖 wrappedKey|header|hint|chunks）
+            // KDF 参数不参与 MAC/AAD：篡改后会派生出不同的 wrapKey，解包 file key 时认证失败
             var footer = new byte[8 + FormatConstants.MacSize];
             BitConverter.TryWriteBytes(footer.AsSpan(0, 8), chunkIndex);
             var digest = mac.GetFinal();
@@ -651,6 +665,44 @@ public sealed class EncryptPipeline
         }
 
         return item with { RelativePath = normalized, FullPath = target.FullName };
+    }
+
+    /// <summary>
+    /// 输出容器不能落在任何输入文件上：Windows 路径大小写不敏感，必须按同样规则比较，
+    /// 否则最终 File.Move(overwrite) 会把源文件替换成密文。
+    /// </summary>
+    private static void EnsureOutputIsSeparate(string outputFull, IReadOnlyList<SourceItem> items)
+    {
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        foreach (var item in items)
+        {
+            if (item.FullPath.Length == 0)
+            {
+                continue;
+            }
+
+            string sourceFull;
+            try
+            {
+                sourceFull = Path.GetFullPath(item.FullPath);
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (!string.Equals(outputFull, sourceFull, comparison))
+            {
+                continue;
+            }
+
+            throw new CryptoException(
+                CryptoErrorCode.InvalidArgument,
+                $"输出路径与要加密的文件相同：{sourceFull}。请换一个保存位置或文件名后再试。");
+        }
     }
 
     private static string ParentOf(string relativePath)

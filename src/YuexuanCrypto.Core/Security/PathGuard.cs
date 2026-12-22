@@ -19,7 +19,23 @@ public static class PathGuard
             return false;
         }
 
-        var s = input.Replace('\\', '/').Trim();
+        var s = input.Replace('\\', '/');
+
+        // 必须在 Trim 之前判断：Windows 会悄悄剥掉文件名尾部的空格与点，
+        // 若这里先 Trim 再放行，"a.txt " 会被当成 "a.txt" 静默改名，与容器清单对不上。
+        if (IsEdgeSpace(s[^1]))
+        {
+            return false;
+        }
+        foreach (var c in s)
+        {
+            if (IsInvisibleSpace(c))
+            {
+                return false;
+            }
+        }
+
+        s = s.Trim();
         while (s.StartsWith("./", StringComparison.Ordinal))
         {
             s = s[2..];
@@ -63,6 +79,22 @@ public static class PathGuard
         normalized = string.Join('/', parts);
         return true;
     }
+
+    /// <summary>尾部空白（含制表符、换行）与尾部零宽字符一律视为非法。</summary>
+    private static bool IsEdgeSpace(char c) =>
+        char.IsWhiteSpace(c) || c is '\uFEFF' or '\u200B';
+
+    /// <summary>
+    /// 不可见空格：各语种的空白分隔符与零宽字符。它们肉眼与普通空格无法区分，
+    /// 出现在文件名里会导致同名不同路径、解包时静默改名或覆盖，直接拒绝。
+    /// </summary>
+    private static bool IsInvisibleSpace(char c) => c switch
+    {
+        '\u00A0' or '\u1680' or '\u2007' or '\u202F' or '\u205F' or '\u3000' => true,
+        >= '\u2000' and <= '\u200B' => true,
+        '\u200C' or '\u200D' or '\u2028' or '\u2029' or '\uFEFF' => true,
+        _ => false
+    };
 
     /// <summary>将相对路径安全映射到目标根目录下；拒绝逃逸与重解析点（junction/symlink）。</summary>
     public static bool TryMapUnderRoot(string rootDir, string relativePath, out string fullPath)

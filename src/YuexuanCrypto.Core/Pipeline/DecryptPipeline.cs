@@ -27,7 +27,6 @@ public sealed class DecryptPipeline
 
         var containerPath = Path.GetFullPath(request.ContainerPath);
         var outputRoot = Path.GetFullPath(request.OutputDirectory);
-        Directory.CreateDirectory(outputRoot);
 
         var sw = Stopwatch.StartNew();
         long bytesDone = 0;
@@ -191,6 +190,11 @@ public sealed class DecryptPipeline
             {
                 throw new CryptoException(CryptoErrorCode.Corrupted, "容器头已损坏。");
             }
+            if (manifest.Entries is null)
+            {
+                // 清单缺字段时反序列化会给出 null，必须在遍历前拦下，不能让它变成空引用异常
+                throw new CryptoException(CryptoErrorCode.Corrupted, "容器头缺少文件清单。");
+            }
 
             filesTotal = 0;
             bytesTotal = 0;
@@ -206,6 +210,17 @@ public sealed class DecryptPipeline
                 }
                 filesTotal++;
                 bytesTotal += entry.Size;
+            }
+
+            // 密码、KDF 参数与清单全部校验通过后才创建输出目录：
+            // 密码错误的尝试不会在磁盘上留下空目录
+            try
+            {
+                Directory.CreateDirectory(outputRoot);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                throw new CryptoException(CryptoErrorCode.IoError, $"无法创建输出目录：{outputRoot}（{ex.Message}）", ex);
             }
 
             // 解密前预检磁盘空间：两阶段提交在提交前会同时占用全部明文，
@@ -691,9 +706,11 @@ public sealed class DecryptPipeline
     private static readonly TimeSpan StalePartAge = TimeSpan.FromHours(24);
 
     /// <summary>
-    /// 清理输出目录里的临时文件，避免被强杀/断电后残留的 .part 永久堆积：
+    /// 清理输出目录里的临时文件，避免被强杀/断电后残留的 .part 永久堆积。
+    /// 只处理本程序命名的临时文件（<c>名字.8位十六进制-序号.part</c>），
+    /// 用户自己的 movie.mp4.part 之类文件一律不动：
     /// 1) 文件名带本次操作 token 的属于本操作，直接删除；
-    /// 2) 其它 .part 只在超过 <see cref="StalePartAge"/> 且能独占打开（说明没有实例在写）时删除。
+    /// 2) 其它本程序临时文件只在超过 <see cref="StalePartAge"/> 且能独占打开（说明没有实例在写）时删除。
     /// 清理失败一律忽略，不影响解密结果。
     /// </summary>
     private static void CleanupPartFiles(string root, string token)
@@ -704,7 +721,13 @@ public sealed class DecryptPipeline
             {
                 try
                 {
-                    if (!Path.GetFileName(file).Contains(token, StringComparison.OrdinalIgnoreCase))
+                    var name = Path.GetFileName(file);
+                    if (!IsOwnPartName(name))
+                    {
+                        continue; // 不是本程序生成的临时文件
+                    }
+
+                    if (!name.Contains(token, StringComparison.OrdinalIgnoreCase))
                     {
                         if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < StalePartAge)
                         {
@@ -724,6 +747,55 @@ public sealed class DecryptPipeline
         {
             // 目录不可枚举时放弃清理
         }
+    }
+
+    /// <summary>
+    /// 判断文件名是否符合本模块的临时文件命名：<c>名字.8位十六进制-序号.part</c>。
+    /// 用来把清理范围限制在自己写出的文件上，避免误删用户自己的 *.part 文件。
+    /// </summary>
+    private static bool IsOwnPartName(string fileName)
+    {
+        if (!fileName.EndsWith(FormatConstants.PartExtension, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var stem = fileName[..^FormatConstants.PartExtension.Length];
+        var dot = stem.LastIndexOf('.');
+        if (dot < 0 || dot == stem.Length - 1)
+        {
+            return false;
+        }
+
+        var suffix = stem[(dot + 1)..];
+        var dash = suffix.IndexOf('-');
+        if (dash != 8)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < 8; i++)
+        {
+            if (!char.IsAsciiHexDigit(suffix[i]))
+            {
+                return false;
+            }
+        }
+
+        var serial = suffix[(dash + 1)..];
+        if (serial.Length == 0)
+        {
+            return false;
+        }
+        foreach (var c in serial)
+        {
+            if (!char.IsAsciiDigit(c))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static string MakeUniquePath(
