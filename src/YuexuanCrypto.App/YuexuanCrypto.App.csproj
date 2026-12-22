@@ -17,7 +17,7 @@
     <Company>yuexuan</Company>
     <Authors>yuexuan</Authors>
     <Description>文件加密工具</Description>
-    <Version>1.1.0</Version>
+    <Version>3.2.0</Version>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <InvariantGlobalization>false</InvariantGlobalization>
     <!-- 自包含单文件：绝不依赖本机安装的 .NET -->

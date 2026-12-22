@@ -719,7 +719,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 if (s.IsDirectory)
                 {
                     // 与核心共用同一套遍历规则（跳过符号链接/联接点，限制层级与数量）
-                    items.AddRange(SourceCollector.Collect([s.FullPath], CancellationToken.None));
+                    items.AddRange(SourceCollector.Collect([s.FullPath], _cts.Token));
                 }
                 else
                 {
@@ -751,6 +751,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 OpenContainingFolder(result.OutputPath);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // 取消可能发生在收集源文件阶段（读取目录树），此时还没进入加密管道
+            StatusText = "加密已取消";
+            MessageBox.Show(
+                "操作已取消。未完成的临时文件已清理，原文件未被修改。",
+                "文件加密",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
         }
         catch (CryptoException ex)
         {
