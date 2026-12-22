@@ -65,7 +65,7 @@ public static class Program
         await RunAsync("Collect_SkipsReparsePoint", Test_Collect_SkipsReparsePoint);
         await RunAsync("Encrypt_TooManyEntries_Rejected", Test_Encrypt_TooManyEntries_Rejected);
         await RunAsync("Encrypt_SymlinkFile_UsesTargetContent", Test_Encrypt_SymlinkFile_UsesTargetContent);
-        await RunAsync("Encrypt_ConcurrentSameOutput_NoPartClash", Test_Encrypt_ConcurrentSameOutput_NoPartClash);
+        await RunAsync("Encrypt_ConcurrentSameOutput_Rejected", Test_Encrypt_ConcurrentSameOutput_Rejected);
         await RunAsync("Decrypt_CleansStaleAndOwnParts", Test_Decrypt_CleansStaleAndOwnParts);
 
         // 输出路径不得覆盖源文件、临时文件清理不得误伤用户文件、损坏清单与 v1 旧格式兼容
@@ -77,6 +77,18 @@ public static class Program
         await RunAsync("Decrypt_V1_LegacyPbkdf2_RoundTrip", Test_Decrypt_V1_LegacyPbkdf2_RoundTrip);
         await RunAsync("Validation_NoOutputDirOnReject", Test_Validation_NoOutputDirOnReject);
         await RunAsync("Encrypt_Overhead_CountsChunks", () => { Test_Encrypt_Overhead_CountsChunks(); return Task.CompletedTask; });
+
+        // 审计修复：短读、清单上限、源文件消失、KDF 组合参数、覆盖原子替换、同名文件夹、盘符根、UNC 前缀
+        await RunAsync("ChunkRead_ShortRead_Filled", Test_ChunkRead_ShortRead_Filled);
+        Run("Manifest_TooLarge_Rejected", Test_Manifest_TooLarge_Rejected);
+        await RunAsync("Manifest_Limit_MatchesDecrypt", Test_Manifest_Limit_MatchesDecrypt);
+        await RunAsync("Encrypt_MissingSource_IsSourceUnavailable", Test_Encrypt_MissingSource_IsSourceUnavailable);
+        await RunAsync("Kdf_Argon2_MemPerThread_Rejected", Test_Kdf_Argon2_MemPerThread_Rejected);
+        await RunAsync("Decrypt_Overwrite_UsesAtomicReplace", Test_Decrypt_Overwrite_UsesAtomicReplace);
+        await RunAsync("Collect_SameNameFolders_Rejected", Test_Collect_SameNameFolders_Rejected);
+        await RunAsync("Encrypt_StaleLock_TakenOver", Test_Encrypt_StaleLock_TakenOver);
+        Run("Collect_DriveRootName_Safe", Test_Collect_DriveRootName_Safe);
+        Run("LongPath_UncPrefix", Test_LongPath_UncPrefix);
 
         Console.WriteLine(new string('-', 48));
         Console.WriteLine($"passed: {_passed}, failed: {_failed}");
@@ -1228,8 +1240,8 @@ public static class Program
         }
     }
 
-    /// <summary>两个实例并发写同一输出路径：临时文件互不干扰，最终容器完整。</summary>
-    private static async Task Test_Encrypt_ConcurrentSameOutput_NoPartClash()
+    /// <summary>两个实例并发写同一输出路径：后启动者必须明确失败，不能静默覆盖先完成的容器。</summary>
+    private static async Task Test_Encrypt_ConcurrentSameOutput_Rejected()
     {
         var dir = TempDir();
         try
@@ -1240,22 +1252,41 @@ public static class Program
             await File.WriteAllTextAsync(b, "BBBB");
             var outPath = Path.Combine(dir, "same.yuexuan");
 
-            var taskA = new EncryptPipeline().EncryptAsync(
-                new EncryptRequest(SourceCollector.Collect([a], CancellationToken.None), "pw", null, outPath),
-                null, CancellationToken.None);
-            var taskB = new EncryptPipeline().EncryptAsync(
-                new EncryptRequest(SourceCollector.Collect([b], CancellationToken.None), "pw", null, outPath),
-                null, CancellationToken.None);
-            await Task.WhenAll(taskA, taskB);
+            async Task<CryptoErrorCode> RunOneAsync(string source)
+            {
+                try
+                {
+                    await new EncryptPipeline().EncryptAsync(
+                        new EncryptRequest(SourceCollector.Collect([source], CancellationToken.None), "pw", null, outPath),
+                        null, CancellationToken.None);
+                    return CryptoErrorCode.None;
+                }
+                catch (CryptoException ex)
+                {
+                    return ex.Code;
+                }
+            }
+
+            // 第一个调用会同步拿到输出锁后才让出线程，第二个必然撞锁
+            var taskA = RunOneAsync(a);
+            var taskB = RunOneAsync(b);
+            var codes = await Task.WhenAll(taskA, taskB);
+
+            Assert(codes.Count(c => c == CryptoErrorCode.None) == 1,
+                $"只能有一个实例成功，实际 {string.Join(",", codes)}");
+            Assert(codes.Count(c => c == CryptoErrorCode.IoError) == 1,
+                $"另一个实例应报 IoError（输出被占用），实际 {string.Join(",", codes)}");
 
             Assert(Directory.GetFiles(dir, "*.part", SearchOption.AllDirectories).Length == 0, "不得留下 .part");
-            var outDir = Path.Combine(dir, "out");
-            await new DecryptPipeline().DecryptAsync(
-                new DecryptRequest(outPath, "pw", outDir, ConflictPolicy.Overwrite), null, CancellationToken.None);
+            Assert(Directory.GetFiles(dir, "*.lock", SearchOption.AllDirectories).Length == 0, "不得留下 .lock");
 
+            var outDir = Path.Combine(dir, "out");
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(outPath, "pw", outDir, ConflictPolicy.Overwrite), null, CancellationToken.None);
+            Assert(r.FileCount == 1, $"最终容器应完整可解，实际 {r.FileCount}");
             var winner = File.Exists(Path.Combine(outDir, "a.txt")) ? "a.txt" : "b.txt";
             var expected = winner == "a.txt" ? "AAAA" : "BBBB";
-            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, winner)) == expected, "最终容器应完整可解");
+            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, winner)) == expected, "最终容器内容应完整");
         }
         finally
         {
@@ -1532,6 +1563,296 @@ public static class Program
         // 清单条目越多，头部预留越大
         Assert(EncryptPipeline.EstimateContainerOverhead(0, chunk, 10)
                > EncryptPipeline.EstimateContainerOverhead(0, chunk, 1), "清单条目应计入头部预留");
+    }
+
+    /// <summary>短读流：一次最多返回 3 字节，模拟 SMB/云占位文件的短读行为。</summary>
+    private sealed class ShortReadStream(byte[] data) : Stream
+    {
+        private int _offset;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => data.Length;
+        public override long Position
+        {
+            get => _offset;
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            var n = Math.Min(Math.Min(3, buffer.Length), data.Length - _offset);
+            if (n <= 0)
+            {
+                return 0;
+            }
+            data.AsSpan(_offset, n).CopyTo(buffer);
+            _offset += n;
+            return n;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    /// <summary>单次读取会被短读截断时，块读取必须循环读满，否则块边界与解密侧假设不一致。</summary>
+    private static async Task Test_ChunkRead_ShortRead_Filled()
+    {
+        var data = Encoding.UTF8.GetBytes("short-read-payload");
+        using var stream = new ShortReadStream(data);
+        var buffer = new byte[data.Length];
+
+        var read = await EncryptPipeline.ReadChunkAsync(stream, buffer, CancellationToken.None);
+        Assert(read == data.Length, $"应循环读满整块，实际 {read}");
+        Assert(buffer.SequenceEqual(data), "读出的内容应与源一致");
+        Assert(await EncryptPipeline.ReadChunkAsync(stream, buffer, CancellationToken.None) == 0, "到达末尾应返回 0");
+
+        // 缓冲区大于剩余数据时，只返回到 EOF 为止的字节数
+        using var tail = new ShortReadStream(data);
+        var big = new byte[data.Length + 16];
+        Assert(await EncryptPipeline.ReadChunkAsync(tail, big, CancellationToken.None) == data.Length,
+            "不足一块时应读到 EOF 为止");
+    }
+
+    /// <summary>加密侧清单上限必须与解密侧的 64 MiB 共用同一常量，超限当场拒绝。</summary>
+    private static void Test_Manifest_TooLarge_Rejected()
+    {
+        Assert(FormatConstants.MaxHeaderBytes == 64 * 1024 * 1024, "上限应为 64 MiB");
+
+        EncryptPipeline.EnsureManifestFits(FormatConstants.MaxHeaderBytes);
+
+        var code = CryptoErrorCode.None;
+        try
+        {
+            EncryptPipeline.EnsureManifestFits(FormatConstants.MaxHeaderBytes + 1);
+        }
+        catch (CryptoException ex)
+        {
+            code = ex.Code;
+        }
+        Assert(code == CryptoErrorCode.InvalidArgument, $"超限清单应报 InvalidArgument，实际 {code}");
+    }
+
+    /// <summary>解密侧读到的清单长度上限同样取自共享常量。</summary>
+    private static async Task Test_Manifest_Limit_MatchesDecrypt()
+    {
+        var dir = TempDir();
+        try
+        {
+            var container = Path.Combine(dir, "big-header.yuexuan");
+            await BuildContainerAsync(container, "pw",
+                new CraftEntry("a.txt", EntryType.File, Encoding.UTF8.GetBytes("x")));
+
+            const int headerLenOffset =
+                7 + 2 + 16 + 1 + 4 + 4 + 1 + FormatConstants.NonceSize + FormatConstants.KeySize + FormatConstants.TagSize;
+            var bytes = await File.ReadAllBytesAsync(container);
+            BitConverter.TryWriteBytes(bytes.AsSpan(headerLenOffset, 4), (uint)FormatConstants.MaxHeaderBytes + 1u);
+            await File.WriteAllBytesAsync(container, bytes);
+
+            var outDir = Path.Combine(dir, "out");
+            var code = await DecryptErrorCodeAsync(container, outDir);
+            Assert(code == CryptoErrorCode.Corrupted, $"超出清单上限应报 Corrupted，实际 {code}");
+            Assert(!Directory.Exists(outDir), "损坏容器不得创建输出目录");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>收集之后源文件消失：必须映射为 SourceUnavailable，不得冒泡系统原文。</summary>
+    private static async Task Test_Encrypt_MissingSource_IsSourceUnavailable()
+    {
+        var dir = TempDir();
+        try
+        {
+            var file = Path.Combine(dir, "gone.txt");
+            await File.WriteAllTextAsync(file, "data");
+            var items = SourceCollector.Collect([file], CancellationToken.None);
+            File.Delete(file);
+
+            var outPath = Path.Combine(dir, "gone.yuexuan");
+            var code = await EncryptErrorCodeAsync(items, outPath);
+            Assert(code == CryptoErrorCode.SourceUnavailable, $"源文件消失应报 SourceUnavailable，实际 {code}");
+            Assert(!File.Exists(outPath), "不得生成容器");
+
+            var statCode = CryptoErrorCode.None;
+            try
+            {
+                EncryptPipeline.StatSourceLength(items[0]);
+            }
+            catch (CryptoException ex)
+            {
+                statCode = ex.Code;
+            }
+            Assert(statCode == CryptoErrorCode.SourceUnavailable, $"长度统计失败应报 SourceUnavailable，实际 {statCode}");
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, true);
+            }
+        }
+    }
+
+    /// <summary>Argon2 要求每线程至少 8 KiB 内存：组合越界必须在解密前按 Corrupted 拒绝。</summary>
+    private static async Task Test_Kdf_Argon2_MemPerThread_Rejected()
+    {
+        Assert(!(KdfParams.DefaultArgon2id with { MemoryKb = 8, Parallelism = 16 }).IsWithinSupportedLimits(),
+            "内存不足以支撑并行度时应拒绝");
+        Assert((KdfParams.DefaultArgon2id with { MemoryKb = 64, Parallelism = 8 }).IsWithinSupportedLimits(),
+            "每线程恰好 8 KiB 时应通过");
+
+        var dir = TempDir();
+        try
+        {
+            var container = Path.Combine(dir, "kdf-par.yuexuan");
+            await BuildContainerAsync(container, "pw",
+                new CraftEntry("a.txt", EntryType.File, Encoding.UTF8.GetBytes("x")));
+
+            // v2 头：algo 之后依次是 mem(4)、iters(4)、par(1)
+            const int memOffset = 7 + 2 + 16 + 1;
+            const int parOffset = memOffset + 4 + 4;
+            var bytes = await File.ReadAllBytesAsync(container);
+            BitConverter.TryWriteBytes(bytes.AsSpan(memOffset, 4), 8u);
+            bytes[parOffset] = 16;
+            await File.WriteAllBytesAsync(container, bytes);
+
+            var code = await DecryptErrorCodeAsync(container, Path.Combine(dir, "out"));
+            Assert(code == CryptoErrorCode.Corrupted, $"内存/并行度组合非法应报 Corrupted，实际 {code}");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>覆盖已有文件：内容必须被替换，且不得留下 .yx-bak / .part 残留。</summary>
+    private static async Task Test_Decrypt_Overwrite_UsesAtomicReplace()
+    {
+        var dir = TempDir();
+        try
+        {
+            var src = Path.Combine(dir, "a.txt");
+            await File.WriteAllTextAsync(src, "new-content");
+            var container = Path.Combine(dir, "c.yuexuan");
+            await new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(SourceCollector.Collect([src], CancellationToken.None), "pw", null, container),
+                null, CancellationToken.None);
+
+            var outDir = Path.Combine(dir, "out");
+            Directory.CreateDirectory(outDir);
+            var dest = Path.Combine(outDir, "a.txt");
+            await File.WriteAllTextAsync(dest, "old-content");
+
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(container, "pw", outDir, ConflictPolicy.Overwrite), null, CancellationToken.None);
+
+            Assert(r.FileCount == 1, $"应覆盖 1 个文件，实际 {r.FileCount}");
+            Assert(await File.ReadAllTextAsync(dest) == "new-content", "覆盖后应是新内容");
+            Assert(Directory.GetFiles(outDir, "*.yx-bak", SearchOption.AllDirectories).Length == 0, "不得留下 .yx-bak");
+            Assert(Directory.GetFiles(outDir, "*.part", SearchOption.AllDirectories).Length == 0, "不得留下 .part");
+
+            if (OperatingSystem.IsWindows())
+            {
+                // 目标被独占打开：替换应失败并跳过该文件，原内容保持不动
+                await File.WriteAllTextAsync(dest, "locked-content");
+                using (new FileStream(dest, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    var locked = await new DecryptPipeline().DecryptAsync(
+                        new DecryptRequest(container, "pw", outDir, ConflictPolicy.Overwrite), null, CancellationToken.None);
+                    Assert(locked.Skipped == 1, $"目标被占用时应跳过，实际 {locked.Skipped}");
+                    Assert(locked.Warnings.Count > 0, "跳过应带原因");
+                }
+                Assert(await File.ReadAllTextAsync(dest) == "locked-content", "被占用时原文件不得被改动");
+                Assert(Directory.GetFiles(outDir, "*.yx-bak", SearchOption.AllDirectories).Length == 0, "失败时不得留下 .yx-bak");
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>真实收集路径：两个不同来源的同名文件夹必须被拒绝，不能静默合并成一个目录。</summary>
+    private static async Task Test_Collect_SameNameFolders_Rejected()
+    {
+        var dir = TempDir();
+        try
+        {
+            var d1 = Path.Combine(dir, "p1", "资料");
+            var d2 = Path.Combine(dir, "p2", "资料");
+            Directory.CreateDirectory(d1);
+            Directory.CreateDirectory(d2);
+            await File.WriteAllTextAsync(Path.Combine(d1, "a.txt"), "one");
+            await File.WriteAllTextAsync(Path.Combine(d2, "b.txt"), "two");
+
+            var items = SourceCollector.Collect([d1, d2], CancellationToken.None);
+            Assert(items.All(i => !i.IsDirectory || i.FullPath.Length > 0), "目录项必须携带来源路径");
+
+            var outPath = Path.Combine(dir, "dup.yuexuan");
+            var code = await EncryptErrorCodeAsync(items, outPath);
+            Assert(code == CryptoErrorCode.InvalidArgument, $"同名文件夹应报 InvalidArgument，实际 {code}");
+            Assert(!File.Exists(outPath), "不得生成容器");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>上次被强杀/断电留下的残留锁：能独占打开就接管，不能把用户永久挡在门外。</summary>
+    private static async Task Test_Encrypt_StaleLock_TakenOver()
+    {
+        var dir = TempDir();
+        try
+        {
+            var src = Path.Combine(dir, "s.txt");
+            await File.WriteAllTextAsync(src, "data");
+            var outPath = Path.Combine(dir, "stale.yuexuan");
+            await File.WriteAllTextAsync(outPath + ".lock", "");
+
+            await new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(SourceCollector.Collect([src], CancellationToken.None), "pw", null, outPath),
+                null, CancellationToken.None);
+
+            Assert(File.Exists(outPath), "残留锁应被接管并完成加密");
+            Assert(!File.Exists(outPath + ".lock"), "完成后不得留下锁文件");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>盘符根目录的名称不能带冒号，否则容器内相对路径会被路径校验拒绝。</summary>
+    private static void Test_Collect_DriveRootName_Safe()
+    {
+        Assert(SourceCollector.SafeRootName(@"C:\") == "C盘", $"盘符根应换成安全名，实际 {SourceCollector.SafeRootName(@"C:\")}");
+        Assert(SourceCollector.SafeRootName("资料") == "资料", "普通文件夹保持原名");
+        Assert(SourceCollector.SafeRootName("") == "根目录", "空名要有兜底");
+
+        Assert(PathGuard.TryNormalizeRelative(SourceCollector.SafeRootName(@"C:\") + "/a.txt", out var norm),
+            "盘符根下的文件应能规范化");
+        Assert(norm == "C盘/a.txt", $"规范化结果不得含冒号，实际 {norm}");
+    }
+
+    /// <summary>Windows 扩展长度路径前缀：UNC 必须写成 \\?\UNC\server\share\...。</summary>
+    private static void Test_LongPath_UncPrefix()
+    {
+        Assert(EncryptPipeline.AddExtendedPathPrefix(@"\\server\share\a.txt") == @"\\?\UNC\server\share\a.txt",
+            "UNC 路径应使用扩展 UNC 前缀");
+        Assert(EncryptPipeline.AddExtendedPathPrefix(@"C:\data\a.txt") == @"\\?\C:\data\a.txt",
+            "本地路径应加扩展长度前缀");
+        Assert(EncryptPipeline.AddExtendedPathPrefix(@"\\?\C:\data\a.txt") == @"\\?\C:\data\a.txt",
+            "已有前缀不得重复添加");
+        Assert(EncryptPipeline.AddExtendedPathPrefix(@"\\?\UNC\server\share\a.txt") == @"\\?\UNC\server\share\a.txt",
+            "已有 UNC 前缀不得重复添加");
     }
 
     private static async Task<CryptoErrorCode> EncryptErrorCodeAsync(List<SourceItem> items, string outputPath)

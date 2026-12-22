@@ -3,8 +3,8 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="clr-namespace:YuexuanCrypto.App.ViewModels"
         Title="文件加密"
-        Height="780" Width="1100"
-        MinHeight="700" MinWidth="980"
+        Height="720" Width="1100"
+        MinHeight="640" MinWidth="980"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource BgBrush}"
         AllowDrop="True"
@@ -252,13 +252,7 @@
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
@@ -268,74 +262,78 @@
                                Foreground="{StaticResource InkBrush}"
                                Margin="0,0,0,12"/>
 
-                    <TextBlock Grid.Row="1" Text="选择加密文件（.yuexuan）" Style="{StaticResource FieldLabel}"/>
-                    <DockPanel Grid.Row="2" Margin="0,0,0,12">
-                        <Button DockPanel.Dock="Right" Content="浏览"
-                                Command="{Binding BrowseDecContainerCommand}"
-                                Style="{StaticResource SecondaryButton}"
-                                MinWidth="72" Height="40" Margin="8,0,0,0"/>
-                        <TextBox Height="40" FontSize="13" Padding="10,8"
-                                 VerticalContentAlignment="Center"
-                                 Text="{Binding DecContainerPath, UpdateSourceTrigger=PropertyChanged}"/>
-                    </DockPanel>
+                    <!-- 可滚动主体：小屏/高 DPI 下也保证「开始解密」与进度区不被挤出屏幕 -->
+                    <ScrollViewer Grid.Row="1"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel>
+                            <TextBlock Text="选择加密文件（.yuexuan）" Style="{StaticResource FieldLabel}"/>
+                            <DockPanel Margin="0,0,0,12">
+                                <Button DockPanel.Dock="Right" Content="浏览"
+                                        Command="{Binding BrowseDecContainerCommand}"
+                                        Style="{StaticResource SecondaryButton}"
+                                        MinWidth="72" Height="40" Margin="8,0,0,0"/>
+                                <TextBox x:Name="DecContainerBox" Height="40" FontSize="13" Padding="10,8"
+                                         VerticalContentAlignment="Center"
+                                         Text="{Binding DecContainerPath, UpdateSourceTrigger=PropertyChanged}"/>
+                            </DockPanel>
 
-                    <Border Grid.Row="3" Background="#EEF2FF" CornerRadius="8" Padding="10,8" Margin="0,0,0,12">
-                        <DockPanel>
-                            <Button DockPanel.Dock="Right"
-                                    Content="显示"
-                                    MinWidth="56" Height="28"
-                                    Style="{StaticResource SecondaryButton}"
-                                    Command="{Binding RevealHintCommand}"
-                                    Visibility="{Binding DecHintToggleVisible}"
-                                    Margin="8,0,0,0"/>
-                            <TextBlock Text="{Binding DecHint}"
-                                       Foreground="{StaticResource AccentBrush}"
-                                       FontSize="12" TextWrapping="Wrap"
-                                       VerticalAlignment="Center"/>
-                        </DockPanel>
-                    </Border>
+                            <Border Background="#EEF2FF" CornerRadius="8" Padding="10,8" Margin="0,0,0,12">
+                                <DockPanel>
+                                    <Button DockPanel.Dock="Right"
+                                            Content="显示"
+                                            MinWidth="56" Height="28"
+                                            Style="{StaticResource SecondaryButton}"
+                                            Command="{Binding RevealHintCommand}"
+                                            Visibility="{Binding DecHintToggleVisible}"
+                                            Margin="8,0,0,0"/>
+                                    <TextBlock Text="{Binding DecHint}"
+                                               Foreground="{StaticResource AccentBrush}"
+                                               FontSize="12" TextWrapping="Wrap"
+                                               VerticalAlignment="Center"/>
+                                </DockPanel>
+                            </Border>
 
-                    <TextBlock Grid.Row="4" Text="密码" Style="{StaticResource FieldLabel}"/>
-                    <DockPanel Grid.Row="5">
-                        <Button DockPanel.Dock="Right"
-                                Content="{Binding ShowDecPasswordGlyph}"
-                                Width="40" Height="40"
-                                Margin="8,0,0,0"
-                                Background="Transparent" BorderThickness="0"
-                                Cursor="Hand" ToolTip="显示/隐藏密码"
-                                Command="{Binding ToggleShowDecPasswordCommand}"/>
-                        <Grid>
-                            <PasswordBox x:Name="DecPwdBox" Height="40" FontSize="14"
-                                         PasswordChanged="OnDecPasswordChanged"/>
-                            <TextBox x:Name="DecPwdVisibleBox" Height="40" FontSize="14"
-                                     Padding="10,8" VerticalContentAlignment="Center"
-                                     Visibility="Collapsed"
-                                     TextChanged="OnDecPasswordVisibleChanged"/>
-                        </Grid>
-                    </DockPanel>
+                            <TextBlock Text="密码" Style="{StaticResource FieldLabel}"/>
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right"
+                                        Content="{Binding ShowDecPasswordGlyph}"
+                                        Width="40" Height="40"
+                                        Margin="8,0,0,0"
+                                        Background="Transparent" BorderThickness="0"
+                                        Cursor="Hand" ToolTip="显示/隐藏密码"
+                                        Command="{Binding ToggleShowDecPasswordCommand}"/>
+                                <Grid>
+                                    <PasswordBox x:Name="DecPwdBox" Height="40" FontSize="14"
+                                                 PasswordChanged="OnDecPasswordChanged"/>
+                                    <TextBox x:Name="DecPwdVisibleBox" Height="40" FontSize="14"
+                                             Padding="10,8" VerticalContentAlignment="Center"
+                                             Visibility="Collapsed"
+                                             TextChanged="OnDecPasswordVisibleChanged"/>
+                                </Grid>
+                            </DockPanel>
 
-                    <TextBlock Grid.Row="6"
-                               Text="忘记密码后将无法解密文件，请务必牢记"
-                               Foreground="{StaticResource DangerBrush}" FontSize="11"
-                               Margin="0,6,0,16"/>
+                            <TextBlock Text="忘记密码后将无法解密文件，请务必牢记"
+                                       Foreground="{StaticResource DangerBrush}" FontSize="11"
+                                       Margin="0,6,0,16"/>
 
-                    <StackPanel Grid.Row="7">
-                        <TextBlock Text="解密到文件夹" Style="{StaticResource FieldLabel}"/>
-                        <DockPanel Margin="0,0,0,12">
-                            <Button DockPanel.Dock="Right" Content="浏览"
-                                    Command="{Binding BrowseDecTargetCommand}"
-                                    Style="{StaticResource SecondaryButton}"
-                                    MinWidth="72" Height="40" Margin="8,0,0,0"/>
-                            <TextBox Height="40" FontSize="13" Padding="10,8"
-                                     VerticalContentAlignment="Center"
-                                     Text="{Binding DecTargetFolder, UpdateSourceTrigger=PropertyChanged}"/>
-                        </DockPanel>
-                        <TextBlock Text="同名文件会询问：覆盖 / 跳过 / 自动改名"
-                                   FontSize="11" Foreground="{StaticResource MutedBrush}"
-                                   TextWrapping="Wrap" Margin="0,0,0,8"/>
-                    </StackPanel>
+                            <TextBlock Text="解密到文件夹" Style="{StaticResource FieldLabel}"/>
+                            <DockPanel Margin="0,0,0,12">
+                                <Button DockPanel.Dock="Right" Content="浏览"
+                                        Command="{Binding BrowseDecTargetCommand}"
+                                        Style="{StaticResource SecondaryButton}"
+                                        MinWidth="72" Height="40" Margin="8,0,0,0"/>
+                                <TextBox x:Name="DecTargetBox" Height="40" FontSize="13" Padding="10,8"
+                                         VerticalContentAlignment="Center"
+                                         Text="{Binding DecTargetFolder, UpdateSourceTrigger=PropertyChanged}"/>
+                            </DockPanel>
+                            <TextBlock Text="同名文件会询问：覆盖 / 跳过 / 自动改名"
+                                       FontSize="11" Foreground="{StaticResource MutedBrush}"
+                                       TextWrapping="Wrap" Margin="0,0,0,8"/>
+                        </StackPanel>
+                    </ScrollViewer>
 
-                    <Button Grid.Row="8"
+                    <Button Grid.Row="2"
                             Content="开始解密"
                             Command="{Binding DecryptCommand}"
                             Style="{StaticResource PrimaryButton}"

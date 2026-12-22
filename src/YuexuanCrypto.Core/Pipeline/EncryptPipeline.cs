@@ -123,8 +123,8 @@ public static class SourceCollector
     public static List<SourceItem> Collect(IEnumerable<string> paths, CancellationToken ct)
     {
         var items = new List<SourceItem>();
-        // 目录按容器内路径去重；文件按磁盘真实路径去重。
-        // 多个不同来源对应同一容器内路径不能再静默丢弃，交给 EncryptPipeline 明确报错。
+        // 目录与文件都按磁盘真实路径去重：不同来源映射到同一容器内路径时，
+        // 不能在这里静默丢弃，交给 EncryptPipeline 明确报错。
         var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -145,7 +145,7 @@ public static class SourceCollector
             {
                 try
                 {
-                    Walk(full, new DirectoryInfo(full).Name, items, seenDirs, seenFiles, ct);
+                    Walk(full, SafeRootName(new DirectoryInfo(full).Name), items, seenDirs, seenFiles, ct);
                 }
                 catch (CryptoException)
                 {
@@ -179,7 +179,9 @@ public static class SourceCollector
     {
         var stack = new Stack<(string Full, string Rel, int Depth)>();
         stack.Push((rootFull, "", 0));
-        var found = false;
+        // 根目录本身也要记录：否则同名不同来源的两个文件夹只会留下两组文件，
+        // 解密时被静默并入同一个目录，用户既看不到提示也分不清来源。
+        AddDir(items, seenDirs, rootFull, rootName);
 
         while (stack.Count > 0)
         {
@@ -202,11 +204,10 @@ public static class SourceCollector
                     continue;
                 }
 
-                found = true;
                 var rel = dirRel.Length == 0 ? entry.Name : dirRel + "/" + entry.Name;
                 if (entry is DirectoryInfo)
                 {
-                    AddDir(items, seenDirs, rootName + "/" + rel);
+                    AddDir(items, seenDirs, entry.FullName, rootName + "/" + rel);
                     stack.Push((entry.FullName, rel, depth + 1));
                 }
                 else
@@ -222,12 +223,6 @@ public static class SourceCollector
                 }
             }
         }
-
-        // 空目录也保留
-        if (!found)
-        {
-            AddDir(items, seenDirs, rootName);
-        }
     }
 
     private static void AddFile(List<SourceItem> items, HashSet<string> seenFiles, string fullPath, string relative)
@@ -242,16 +237,33 @@ public static class SourceCollector
         }
     }
 
-    private static void AddDir(List<SourceItem> items, HashSet<string> seenDirs, string relative)
+    private static void AddDir(List<SourceItem> items, HashSet<string> seenDirs, string fullPath, string relative)
     {
         if (!PathGuard.TryNormalizeRelative(relative, out var norm))
         {
             throw new CryptoException(CryptoErrorCode.PathUnsafe, $"不安全的路径：{relative}");
         }
-        if (seenDirs.Add(norm))
+        // 目录项也要保留来源绝对路径：同名不同来源的两个文件夹必须能被识别出来并拒绝，
+        // 否则 C:\A\资料 与 D:\B\资料 会被静默合并成一个 资料/ 目录。
+        if (seenDirs.Add(Path.GetFullPath(fullPath)))
         {
-            items.Add(new SourceItem("", norm, true));
+            items.Add(new SourceItem(fullPath, norm, true));
         }
+    }
+
+    /// <summary>
+    /// 根目录名：盘符根（如 C:\）的 Name 会带冒号，直接拼进容器内路径会被路径校验拒绝，
+    /// 这里换成「C盘」这类安全名称；普通文件夹保持原名。
+    /// </summary>
+    internal static string SafeRootName(string name)
+    {
+        if (name.IndexOfAny([':', '/', '\\']) < 0)
+        {
+            return name.Length == 0 ? "根目录" : name;
+        }
+
+        var trimmed = name.TrimEnd('\\', '/').Replace(":", "");
+        return trimmed.Length == 0 ? "根目录" : trimmed + "盘";
     }
 }
 
@@ -308,7 +320,7 @@ public sealed class EncryptPipeline
         var sizeByPath = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in fileItems)
         {
-            long len = new FileInfo(item.FullPath).Length;
+            long len = StatSourceLength(item);
             sizeByPath[item.RelativePath] = len;
             totalBytes += len;
         }
@@ -372,13 +384,36 @@ public sealed class EncryptPipeline
         }
 
         FileStream? fs = null;
+        FileStream? lockFs = null;
         KeyDerivation.DerivedKeys? keys = null;
         StreamMac? mac = null;
         var plainBuf = Array.Empty<byte>();
+        var lockPath = outputFull + ".lock";
 
         try
         {
             Report();
+            // 同一输出路径同一时刻只允许一个写入者。否则两个实例并发加密同一路径时，
+            // 后完成者会静默覆盖先完成者的结果，用户却以为两份备份都在。
+            try
+            {
+                lockFs = new FileStream(
+                    lockPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+            }
+            catch (IOException ex)
+            {
+                // 锁文件已存在：能独占打开说明是上次被强杀/断电留下的残留锁，接管后继续；
+                // 打不开说明确实有另一个操作正在写同一输出，必须明确拒绝。
+                lockFs = TryTakeOverStaleLock(lockPath);
+                if (lockFs is null)
+                {
+                    throw new CryptoException(
+                        CryptoErrorCode.IoError,
+                        $"另一个操作正在写入同一输出文件，请稍后重试：{outputFull}",
+                        ex);
+                }
+            }
+
             fs = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true);
 
             var salt = new byte[FormatConstants.SaltSize];
@@ -411,6 +446,8 @@ public sealed class EncryptPipeline
             }
 
             var headerBlob = HeaderCipher.EncryptManifest(manifest, keys.HeaderKey);
+            // 与解密侧共用同一上限，避免写出一个自己解不开的容器
+            EnsureManifestFits(headerBlob.Length);
             var wrappedKey = KeyDerivation.WrapFileKey(keys.WrapKey, keys.FileKey, salt, FormatConstants.Version);
 
             // v2 固定头（含 KDF 参数，便于未来改参仍可解密）
@@ -452,7 +489,9 @@ public sealed class EncryptPipeline
                 while (true)
                 {
                     ct.ThrowIfCancellationRequested();
-                    int read = await input.ReadAsync(plainBuf.AsMemory(0, plainBuf.Length), ct).ConfigureAwait(false);
+                    // 必须读满一个块：SMB/云占位文件/过滤驱动都可能短读，
+                    // 而解密侧是按清单 Size 反推每块长度的（除最后一块外都是整块）。
+                    int read = await ReadChunkAsync(input, plainBuf, ct).ConfigureAwait(false);
                     if (read <= 0)
                     {
                         break;
@@ -536,6 +575,11 @@ public sealed class EncryptPipeline
             if (fs is not null)
             {
                 await fs.DisposeAsync().ConfigureAwait(false);
+            }
+            // 释放占位锁（DeleteOnClose 会连同锁文件一起删除）
+            if (lockFs is not null)
+            {
+                await lockFs.DisposeAsync().ConfigureAwait(false);
             }
         }
     }
@@ -779,12 +823,102 @@ public sealed class EncryptPipeline
         }
     }
 
+    /// <summary>
+    /// 反复读取直到填满缓冲区或到达文件末尾，避免短读改变块边界：
+    /// 解密侧按清单 Size 反推每块长度，写出短块会让容器无法解密。
+    /// </summary>
+    internal static async Task<int> ReadChunkAsync(Stream stream, byte[] buffer, CancellationToken ct)
+    {
+        var total = 0;
+        while (total < buffer.Length)
+        {
+            var read = await stream
+                .ReadAsync(buffer.AsMemory(total, buffer.Length - total), ct)
+                .ConfigureAwait(false);
+            if (read <= 0)
+            {
+                break;
+            }
+            total += read;
+        }
+        return total;
+    }
+
+    /// <summary>
+    /// 读取源文件长度。文件在收集之后被删除/改名/无权限时，统一映射为 SourceUnavailable，
+    /// 文案只用相对路径，避免把系统原文与绝对路径直接抛给用户。
+    /// </summary>
+    internal static long StatSourceLength(SourceItem item)
+    {
+        try
+        {
+            return new FileInfo(item.FullPath).Length;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                       or ArgumentException or NotSupportedException)
+        {
+            throw new CryptoException(
+                CryptoErrorCode.SourceUnavailable,
+                $"无法读取源文件：{item.RelativePath}（文件可能已被移动、删除或无权访问）",
+                ex);
+        }
+    }
+
+    /// <summary>
+    /// 接管被强杀/断电留下的残留锁：能独占打开说明没有其它写入者。
+    /// 返回 null 表示锁确实被其它操作持有。
+    /// </summary>
+    private static FileStream? TryTakeOverStaleLock(string lockPath)
+    {
+        try
+        {
+            using (new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+            }
+            File.Delete(lockPath);
+            return new FileStream(lockPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>清单超过解密侧上限时当场拒绝，而不是写出一个自己都解不开的容器。</summary>
+    internal static void EnsureManifestFits(int headerLength)
+    {
+        if (headerLength > FormatConstants.MaxHeaderBytes)
+        {
+            throw new CryptoException(
+                CryptoErrorCode.InvalidArgument,
+                $"文件清单过大（约 {headerLength / 1024.0 / 1024:F1} MB，" +
+                $"上限 {FormatConstants.MaxHeaderBytes / 1024 / 1024} MB），请分批加密。");
+        }
+    }
+
+    /// <summary>
+    /// Windows 扩展长度路径前缀。UNC 路径必须写成 <c>\\?\UNC\server\share\...</c>，
+    /// 直接在 <c>\\server\share</c> 前拼 <c>\\?\</c> 会得到非法路径。
+    /// </summary>
+    internal static string AddExtendedPathPrefix(string fullPath)
+    {
+        if (fullPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            return fullPath;
+        }
+        if (fullPath.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            return @"\\?\UNC\" + fullPath[2..];
+        }
+        return @"\\?\" + fullPath;
+    }
+
     internal static FileStream OpenReadLongPath(string path)
     {
         var full = Path.GetFullPath(path);
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && !full.StartsWith(@"\\?\", StringComparison.Ordinal))
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
-            full = @"\\?\" + full;
+            full = AddExtendedPathPrefix(full);
         }
         return new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true);
     }
@@ -828,9 +962,9 @@ public sealed class EncryptPipeline
         {
             Directory.CreateDirectory(dir);
         }
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && !full.StartsWith(@"\\?\", StringComparison.Ordinal))
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
-            full = @"\\?\" + full;
+            full = AddExtendedPathPrefix(full);
         }
         return new FileStream(full, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true);
     }

@@ -80,22 +80,35 @@ public partial class MainWindow : Window
 
         if (e.Key == System.Windows.Input.Key.Enter && ViewModel.IsIdle)
         {
-            // 焦点在哪一侧就触发哪一侧
-            var focused = System.Windows.Input.Keyboard.FocusedElement as DependencyObject;
+            // 只有焦点在输入框里才拦截 Enter：焦点在按钮/列表上时交给控件自己处理，
+            // 否则在「清空」「添加文件」上敲回车会误触发一次完整加密。
             bool inDecrypt = false;
+            bool inInput = false;
+            var focused = System.Windows.Input.Keyboard.FocusedElement as DependencyObject;
             while (focused is not null)
             {
-                if (focused is System.Windows.Controls.TextBox tb && tb.Name.StartsWith("Dec", StringComparison.OrdinalIgnoreCase))
+                if (focused is System.Windows.Controls.TextBox tb)
                 {
-                    inDecrypt = true;
+                    inInput = true;
+                    inDecrypt = tb.Name.StartsWith("Dec", StringComparison.OrdinalIgnoreCase);
                     break;
                 }
-                if (focused is System.Windows.Controls.PasswordBox pb && pb.Name.StartsWith("Dec", StringComparison.OrdinalIgnoreCase))
+                if (focused is System.Windows.Controls.PasswordBox pb)
                 {
-                    inDecrypt = true;
+                    inInput = true;
+                    inDecrypt = pb.Name.StartsWith("Dec", StringComparison.OrdinalIgnoreCase);
                     break;
                 }
-                focused = System.Windows.Media.VisualTreeHelper.GetParent(focused);
+
+                // VisualTreeHelper 只接受 Visual/Visual3D：焦点可能是文本里的 Run 等 ContentElement
+                focused = focused is System.Windows.Media.Visual or System.Windows.Media.Media3D.Visual3D
+                    ? System.Windows.Media.VisualTreeHelper.GetParent(focused)
+                    : null;
+            }
+
+            if (!inInput)
+            {
+                return;
             }
 
             var cmd = inDecrypt ? ViewModel.DecryptCommand : ViewModel.EncryptCommand;

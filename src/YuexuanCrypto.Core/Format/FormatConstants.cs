@@ -43,6 +43,12 @@ public static class FormatConstants
     public const string TagInfo = "YXENC-TAG-v1";
     public const string HintInfo = "YXENC-HINT-v1";
 
+    /// <summary>
+    /// 清单（容器头）字节上限。加密侧写出与解密侧读取共用同一个值：
+    /// 写出超过上限的清单等于生成一个自己都解不开的容器。
+    /// </summary>
+    public const int MaxHeaderBytes = 64 * 1024 * 1024;
+
     public const string PartExtension = ".part";
     public const string ContainerExtension = ".yuexuan";
 }

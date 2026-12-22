@@ -12,6 +12,8 @@ public partial class ConflictDialog : Window
     {
         InitializeComponent();
         FileNameText.Text = relativePath;
+        // 只显示一行省略号，完整路径放在提示里，避免超长路径把按钮挤出可视区
+        FileNameText.ToolTip = relativePath;
     }
 
     private void OnOverwrite(object sender, RoutedEventArgs e)

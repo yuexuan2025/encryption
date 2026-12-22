@@ -35,7 +35,8 @@ public sealed record KdfParams(
         FormatConstants.KdfArgon2id =>
             MemoryKb is >= 8 and <= 1_048_576 &&   // 8 KiB ~ 1 GiB
             Iterations is >= 1 and <= 64 &&
-            Parallelism is >= 1 and <= 16,
+            Parallelism is >= 1 and <= 16 &&
+            MemoryKb >= 8 * Parallelism,           // Argon2 要求每线程至少 8 KiB 内存
         _ => false
     };
 }

@@ -139,7 +139,7 @@ public sealed class DecryptPipeline
             var headerLenBytes = await ReadExactAsync(fs, 4, ct).ConfigureAwait(false)
                 ?? throw new CryptoException(CryptoErrorCode.Corrupted, "容器头不完整。");
             uint headerLen = BitConverter.ToUInt32(headerLenBytes);
-            if (headerLen > 64 * 1024 * 1024)
+            if (headerLen > FormatConstants.MaxHeaderBytes)
             {
                 throw new CryptoException(CryptoErrorCode.Corrupted, "容器头过大，文件可能已损坏。");
             }
@@ -162,6 +162,12 @@ public sealed class DecryptPipeline
             try
             {
                 wrapKey = KeyDerivation.DeriveWrapKey(passwordBytes, salt, kdf);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+            {
+                // 头部参数不受密码保护：非法组合属于容器损坏，不能报成 IO 失败
+                throw new CryptoException(
+                    CryptoErrorCode.Corrupted, "容器的密钥派生参数异常，已拒绝解密。", ex);
             }
             finally
             {
@@ -445,27 +451,39 @@ public sealed class DecryptPipeline
                     {
                         backup = dest + "." + tempToken + ".yx-bak";
                         TryDelete(backup);
-                        File.Move(dest, backup);
-                    }
+                        try
+                        {
+                            // 原子替换：目标与备份在同一次调用里完成交换，
+                            // 不会出现「dest 已消失、只剩备份名」的断电窗口
+                            File.Replace(part, dest, backup, ignoreMetadataErrors: true);
+                        }
+                        catch (Exception ex) when (ex is PlatformNotSupportedException
+                                                       or IOException or UnauthorizedAccessException)
+                        {
+                            // 文件系统不支持原子替换（部分网络盘/FAT）时回退到两次改名
+                            File.Move(dest, backup);
+                            try
+                            {
+                                File.Move(part, dest, overwrite: true);
+                            }
+                            catch
+                            {
+                                // 只回滚这一个文件：把备份放回原位
+                                if (File.Exists(backup) && !File.Exists(dest))
+                                {
+                                    File.Move(backup, dest);
+                                }
+                                throw;
+                            }
+                        }
 
-                    try
+                        TryDelete(backup);
+                    }
+                    else
                     {
                         File.Move(part, dest, overwrite: true);
                     }
-                    catch
-                    {
-                        // 只回滚这一个文件：把备份放回原位
-                        if (backup is not null && File.Exists(backup) && !File.Exists(dest))
-                        {
-                            File.Move(backup, dest);
-                        }
-                        throw;
-                    }
 
-                    if (backup is not null)
-                    {
-                        TryDelete(backup);
-                    }
                     delivered++;
                 }
                 catch (Exception ex)
@@ -576,7 +594,7 @@ public sealed class DecryptPipeline
                 return null;
             }
             uint headerLen = BitConverter.ToUInt32(lenBuf);
-            if (headerLen > 64 * 1024 * 1024)
+            if (headerLen > FormatConstants.MaxHeaderBytes)
             {
                 return null;
             }
