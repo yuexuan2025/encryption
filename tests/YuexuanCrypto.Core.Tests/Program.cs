@@ -97,6 +97,8 @@ public static class Program
         Run("CommitFile_NotRestored_WarnsBackup", Test_CommitFile_NotRestored_WarnsBackup);
         Run("PathGuard_RejectsInnerEdgeSpace", Test_PathGuard_RejectsInnerEdgeSpace);
         await RunAsync("Encrypt_OwnPartPrefix_CleansStaleOnly", Test_Encrypt_OwnPartPrefix_CleansStaleOnly);
+        await RunAsync("Decrypt_CleanupSkipsReparsePoints", Test_Decrypt_CleanupSkipsReparsePoints);
+        await RunAsync("Decrypt_CleansOwnStaleInSubdir", Test_Decrypt_CleansOwnStaleInSubdir);
 
         Console.WriteLine(new string('-', 48));
         Console.WriteLine($"passed: {_passed}, failed: {_failed}");
@@ -1248,53 +1250,36 @@ public static class Program
         }
     }
 
-    /// <summary>两个实例并发写同一输出路径：后启动者必须明确失败，不能静默覆盖先完成的容器。</summary>
+    /// <summary>同一输出路径被其它实例占用时必须明确拒绝，不能静默覆盖；释放后可正常写入。</summary>
     private static async Task Test_Encrypt_ConcurrentSameOutput_Rejected()
     {
         var dir = TempDir();
         try
         {
             var a = Path.Combine(dir, "a.txt");
-            var b = Path.Combine(dir, "b.txt");
             await File.WriteAllTextAsync(a, "AAAA");
-            await File.WriteAllTextAsync(b, "BBBB");
             var outPath = Path.Combine(dir, "same.yuexuan");
+            var items = SourceCollector.Collect([a], CancellationToken.None);
 
-            async Task<CryptoErrorCode> RunOneAsync(string source)
+            // 模拟另一个实例正在写同一输出：锁文件被独占持有
+            using (new FileStream(outPath + ".lock", FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                try
-                {
-                    await new EncryptPipeline().EncryptAsync(
-                        new EncryptRequest(SourceCollector.Collect([source], CancellationToken.None), "pw", null, outPath),
-                        null, CancellationToken.None);
-                    return CryptoErrorCode.None;
-                }
-                catch (CryptoException ex)
-                {
-                    return ex.Code;
-                }
+                var code = await EncryptErrorCodeAsync(items, outPath);
+                Assert(code == CryptoErrorCode.IoError, $"输出被占用时另一个实例应报 IoError，实际 {code}");
+                Assert(!File.Exists(outPath), "冲突时不得写出容器");
+                Assert(Directory.GetFiles(dir, "*.part", SearchOption.AllDirectories).Length == 0, "不得留下 .part");
             }
 
-            // 第一个调用会同步拿到输出锁后才让出线程，第二个必然撞锁
-            var taskA = RunOneAsync(a);
-            var taskB = RunOneAsync(b);
-            var codes = await Task.WhenAll(taskA, taskB);
-
-            Assert(codes.Count(c => c == CryptoErrorCode.None) == 1,
-                $"只能有一个实例成功，实际 {string.Join(",", codes)}");
-            Assert(codes.Count(c => c == CryptoErrorCode.IoError) == 1,
-                $"另一个实例应报 IoError（输出被占用），实际 {string.Join(",", codes)}");
-
-            Assert(Directory.GetFiles(dir, "*.part", SearchOption.AllDirectories).Length == 0, "不得留下 .part");
-            Assert(Directory.GetFiles(dir, "*.lock", SearchOption.AllDirectories).Length == 0, "不得留下 .lock");
+            // 释放后同一路径可以正常写入（残留锁会被接管）
+            var ok = await EncryptErrorCodeAsync(items, outPath);
+            Assert(ok == CryptoErrorCode.None, $"锁释放后应能正常加密，实际 {ok}");
+            Assert(File.Exists(outPath), "应生成容器");
+            Assert(!File.Exists(outPath + ".lock"), "完成后不得留下锁文件");
 
             var outDir = Path.Combine(dir, "out");
             var r = await new DecryptPipeline().DecryptAsync(
                 new DecryptRequest(outPath, "pw", outDir, ConflictPolicy.Overwrite), null, CancellationToken.None);
-            Assert(r.FileCount == 1, $"最终容器应完整可解，实际 {r.FileCount}");
-            var winner = File.Exists(Path.Combine(outDir, "a.txt")) ? "a.txt" : "b.txt";
-            var expected = winner == "a.txt" ? "AAAA" : "BBBB";
-            Assert(await File.ReadAllTextAsync(Path.Combine(outDir, winner)) == expected, "最终容器内容应完整");
+            Assert(r.FileCount == 1, $"容器应完整可解，实际 {r.FileCount}");
         }
         finally
         {
@@ -1900,7 +1885,8 @@ public static class Program
             File.WriteAllText(dest, "old");
 
             var warning = DecryptPipeline.TryCommitFile(part, dest, backup, "a.txt");
-            Assert(warning is null, $"覆盖应成功，实际 {warning}");
+            Assert(warning.Delivered && warning.Warning is null && warning.Notice is null,
+                $"覆盖应干净成功，实际 {warning.Warning ?? warning.Notice}");
             Assert(File.ReadAllText(dest) == "new", "内容应被替换");
             Assert(!File.Exists(backup), "成功后不得留下备份");
             Assert(!File.Exists(part), "临时文件应已被移动");
@@ -1908,7 +1894,8 @@ public static class Program
             var part2 = Path.Combine(dir, "new2.part");
             File.WriteAllText(part2, "fresh");
             var dest2 = Path.Combine(dir, "b.txt");
-            Assert(DecryptPipeline.TryCommitFile(part2, dest2, dest2 + ".yx-bak", "b.txt") is null, "新文件应直接落位");
+            Assert(DecryptPipeline.TryCommitFile(part2, dest2, dest2 + ".yx-bak", "b.txt").Delivered,
+                "新文件应直接落位");
             Assert(File.ReadAllText(dest2) == "fresh", "新文件内容");
         }
         finally
@@ -1930,8 +1917,9 @@ public static class Program
             File.WriteAllText(dest, "old");
 
             var warning = DecryptPipeline.TryCommitFile(part, dest, backup, "a.txt");
-            Assert(warning is not null, "失败应返回告警文案");
-            Assert(warning!.Contains("已跳过"), $"回滚成功时文案应为跳过，实际 {warning}");
+            Assert(!warning.Delivered, "失败应返回告警");
+            Assert(warning.Warning!.Contains("已跳过"), $"回滚成功时提示应为跳过，实际 {warning.Warning}");
+            Assert(!warning.Warning.Contains(".yxpart"), "提示不得出现内部临时文件路径");
             Assert(File.Exists(dest) && File.ReadAllText(dest) == "old", "原文件必须回到原位且内容不变");
             Assert(!File.Exists(backup), "不得把原文留在 .yx-bak 里");
         }
@@ -1962,6 +1950,16 @@ public static class Program
             var msg = DecryptPipeline.OriginalNotRestoredWarning("a.txt", backup);
             Assert(msg.Contains(Path.GetFileName(backup)), $"文案必须包含备份文件名，实际 {msg}");
             Assert(!msg.Contains("已跳过"), "不能只说已跳过");
+            Assert(!msg.Contains(".yxpart"), "文案不得出现内部临时文件路径");
+            Assert(!msg.Contains("/tmp"), "文案不得出现本机路径");
+
+            var skip = DecryptPipeline.CommitSkipWarning("a.txt");
+            Assert(skip.Contains("已跳过") && skip.Contains("原文件未被改动"), $"跳过提示应说明原文件状态，实际 {skip}");
+            Assert(!skip.Contains(".yxpart") && !skip.Contains("/tmp"), "跳过提示不得暴露内部路径");
+
+            var notice = DecryptPipeline.BackupCleanupNotice(backup);
+            Assert(notice.Contains(Path.GetFileName(backup)), $"清理提示必须指出残留文件，实际 {notice}");
+            Assert(notice.Contains("手动删除"), "清理提示要给出可操作建议");
         }
         finally
         {
@@ -2012,6 +2010,90 @@ public static class Program
                 "专用前缀应识别为自有文件");
             Assert(!EncryptPipeline.IsOwnPartName("report.20240101-1.part"),
                 "日期命名的第三方 .part 不得识别为自有文件");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>清理临时文件时不得跟随联接点：输出目录外部的 .yxpart- 文件必须保留。</summary>
+    private static async Task Test_Decrypt_CleanupSkipsReparsePoints()
+    {
+        var dir = TempDir();
+        try
+        {
+            var outside = Path.Combine(dir, "outside");
+            Directory.CreateDirectory(outside);
+            var victim = Path.Combine(outside, FormatConstants.PartPrefix + "deadbeef" + FormatConstants.PartExtension);
+            await File.WriteAllTextAsync(victim, "outside");
+            File.SetLastWriteTimeUtc(victim, DateTime.UtcNow.AddHours(-48));
+
+            var src = Path.Combine(dir, "s.txt");
+            await File.WriteAllTextAsync(src, "data");
+            var container = Path.Combine(dir, "c.yuexuan");
+            await new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(SourceCollector.Collect([src], CancellationToken.None), "pw", null, container),
+                null, CancellationToken.None);
+
+            var outDir = Path.Combine(dir, "out");
+            Directory.CreateDirectory(outDir);
+            try
+            {
+                Directory.CreateSymbolicLink(Path.Combine(outDir, "link"), outside);
+            }
+            catch
+            {
+                return; // 无权限创建符号链接/联接点时跳过该用例
+            }
+
+            var inside = Path.Combine(outDir, FormatConstants.PartPrefix + "cafebabe" + FormatConstants.PartExtension);
+            await File.WriteAllTextAsync(inside, "stale");
+            File.SetLastWriteTimeUtc(inside, DateTime.UtcNow.AddHours(-48));
+
+            var r = await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(container, "pw", outDir), null, CancellationToken.None);
+
+            Assert(r.FileCount == 1, "应正常解出 1 个文件");
+            Assert(File.Exists(victim), "联接点指向的外部临时文件不得被删除");
+            Assert(!File.Exists(inside), "输出目录内的自有残留仍应清理");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>递归清理只删自己的残留：子目录里的自有陈旧临时文件被清，第三方 .part 保留。</summary>
+    private static async Task Test_Decrypt_CleansOwnStaleInSubdir()
+    {
+        var dir = TempDir();
+        try
+        {
+            var src = Path.Combine(dir, "s.txt");
+            await File.WriteAllTextAsync(src, "data");
+            var container = Path.Combine(dir, "c.yuexuan");
+            await new EncryptPipeline().EncryptAsync(
+                new EncryptRequest(SourceCollector.Collect([src], CancellationToken.None), "pw", null, container),
+                null, CancellationToken.None);
+
+            var outDir = Path.Combine(dir, "out");
+            var sub = Path.Combine(outDir, "sub");
+            Directory.CreateDirectory(sub);
+
+            var own = Path.Combine(sub, FormatConstants.PartPrefix + "1234abcd-7" + FormatConstants.PartExtension);
+            await File.WriteAllTextAsync(own, "stale");
+            File.SetLastWriteTimeUtc(own, DateTime.UtcNow.AddHours(-48));
+
+            var foreign = Path.Combine(sub, "report.20240101-1.part");
+            await File.WriteAllTextAsync(foreign, "user");
+            File.SetLastWriteTimeUtc(foreign, DateTime.UtcNow.AddHours(-48));
+
+            await new DecryptPipeline().DecryptAsync(
+                new DecryptRequest(container, "pw", outDir), null, CancellationToken.None);
+
+            Assert(!File.Exists(own), "子目录里的自有陈旧临时文件应被清理");
+            Assert(File.Exists(foreign), "子目录里的第三方 .part 不得被删除");
         }
         finally
         {

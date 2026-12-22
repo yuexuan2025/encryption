@@ -834,8 +834,16 @@ public sealed class EncryptPipeline
 
         try
         {
-            var option = recursive ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
-            foreach (var file in Directory.EnumerateFiles(root, "*" + FormatConstants.PartExtension, option))
+            // 枚举时跳过重解析点：否则会顺着联接点/符号链接递归到输出目录之外，
+            // 把别人的文件当成本程序残留清掉
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = recursive,
+                AttributesToSkip = FileAttributes.ReparsePoint,
+                IgnoreInaccessible = true,
+                MatchType = MatchType.Simple
+            };
+            foreach (var file in Directory.EnumerateFiles(root, "*" + FormatConstants.PartExtension, options))
             {
                 try
                 {

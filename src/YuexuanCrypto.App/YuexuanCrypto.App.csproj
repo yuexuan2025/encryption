@@ -17,7 +17,7 @@
     <Company>yuexuan</Company>
     <Authors>yuexuan</Authors>
     <Description>文件加密工具</Description>
-    <Version>3.3.0</Version>
+    <Version>3.3.1</Version>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <InvariantGlobalization>false</InvariantGlobalization>
     <!-- 自包含单文件：绝不依赖本机安装的 .NET -->
@@ -27,6 +27,13 @@
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <PublishTrimmed>false</PublishTrimmed>
     <IncludeAllContentForSelfExtract>false</IncludeAllContentForSelfExtract>
+  </PropertyGroup>
+
+  <!-- 发布产物不写调试符号/源码路径，避免把本机构建目录带进 exe -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <Deterministic>true</Deterministic>
   </PropertyGroup>
 
   <ItemGroup>

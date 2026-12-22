@@ -4,5 +4,7 @@
     <RepoRoot>$(MSBuildThisFileDirectory)</RepoRoot>
     <RestorePackagesPath>$(RepoRoot).nuget-packages</RestorePackagesPath>
     <NuGetPackageRoot>$(RepoRoot).nuget-packages\</NuGetPackageRoot>
+    <!-- 编译期把仓库绝对路径映射成中性路径，产物里不出现本机构建目录/用户名 -->
+    <PathMap>$(MSBuildThisFileDirectory)=/src</PathMap>
   </PropertyGroup>
 </Project>

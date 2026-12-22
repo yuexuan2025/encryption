@@ -454,22 +454,27 @@ public sealed class DecryptPipeline
                     }
 
                     var backup = dest + "." + tempToken + ".yx-bak";
-                    var warning = TryCommitFile(part, dest, backup, entryPath);
-                    if (warning is null)
+                    var result = TryCommitFile(part, dest, backup, entryPath);
+                    if (result.Delivered)
                     {
                         delivered++;
+                        if (result.Notice is not null)
+                        {
+                            warnings.Add(result.Notice);
+                        }
                         continue;
                     }
 
                     TryDelete(part);
                     skipped++;
-                    warnings.Add(warning);
+                    warnings.Add(result.Warning!);
                 }
                 catch (Exception ex)
                 {
+                    Trace.WriteLine($"[commit] 提交文件异常：{entryPath}；{ex}");
                     TryDelete(part);
                     skipped++;
-                    warnings.Add($"写入目标失败，已跳过：{entryPath}（{ex.Message}）");
+                    warnings.Add(CommitSkipWarning(entryPath));
                 }
             }
 
@@ -699,17 +704,22 @@ public sealed class DecryptPipeline
         }
     }
 
+    /// <summary>单文件提交结果：Warning 为需要用户注意的跳过原因，Notice 为成功后的清理提示。</summary>
+    internal sealed record CommitResult(string? Warning = null, string? Notice = null)
+    {
+        public bool Delivered => Warning is null;
+    }
+
     /// <summary>
-    /// 把临时文件提交到最终路径：成功返回 null；
-    /// 失败时尽量把原文件放回可见位置，并返回给用户看的告警文案
-    /// （若连回滚都失败，文案会包含备份文件名，绝不静默把原文藏起来）。
+    /// 把临时文件提交到最终路径。成功时返回 <see cref="CommitResult.Delivered"/> 为 true；
+    /// 失败时尽量把原文件放回可见位置，告警文案只用中文，技术细节写调试输出。
     /// </summary>
-    internal static string? TryCommitFile(string part, string dest, string backup, string entryPath)
+    internal static CommitResult TryCommitFile(string part, string dest, string backup, string entryPath)
     {
         if (!File.Exists(dest))
         {
             File.Move(part, dest, overwrite: true);
-            return null;
+            return new CommitResult();
         }
 
         TryDelete(backup);
@@ -718,12 +728,12 @@ public sealed class DecryptPipeline
             // 原子替换：目标与备份在同一次调用里完成交换，
             // 不会出现「dest 已消失、只剩备份名」的断电窗口
             File.Replace(part, dest, backup, ignoreMetadataErrors: true);
-            TryDelete(backup);
-            return null;
+            return new CommitResult(Notice: DeleteBackup(backup));
         }
         catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
         {
             // 文件系统不支持原子替换（部分网络盘/FAT）时回退到两次改名
+            Trace.WriteLine($"[commit] 原子替换失败，回退两次改名：{entryPath}；{ex}");
         }
 
         try
@@ -733,24 +743,37 @@ public sealed class DecryptPipeline
         catch (Exception ex)
         {
             // 还没动到原文件：它仍在原位，直接跳过
-            return $"写入目标失败，已跳过：{entryPath}（{ex.Message}）";
+            Trace.WriteLine($"[commit] 备份原文件失败：{entryPath}；{ex}");
+            return new CommitResult(Warning: CommitSkipWarning(entryPath));
         }
 
         try
         {
             File.Move(part, dest, overwrite: true);
-            TryDelete(backup);
-            return null;
+            return new CommitResult(Notice: DeleteBackup(backup));
         }
         catch (Exception ex)
         {
+            Trace.WriteLine($"[commit] 写入目标失败：{entryPath}；临时文件={part}；{ex}");
             // 回滚：把原文放回可见位置，不能让它以 .yx-bak 的名字消失
             if (TryRestoreOriginal(backup, dest))
             {
-                return $"写入目标失败，已跳过：{entryPath}（{ex.Message}）";
+                return new CommitResult(Warning: CommitSkipWarning(entryPath));
             }
-            return OriginalNotRestoredWarning(entryPath, backup);
+            return new CommitResult(Warning: OriginalNotRestoredWarning(entryPath, backup));
         }
+    }
+
+    /// <summary>删除过渡备份；删不掉时给出可操作的提示，而不是静默吞掉。</summary>
+    private static string? DeleteBackup(string backup)
+    {
+        TryDelete(backup);
+        if (!File.Exists(backup))
+        {
+            return null;
+        }
+        Trace.WriteLine($"[commit] 过渡备份未能删除：{backup}");
+        return BackupCleanupNotice(backup);
     }
 
     /// <summary>把备份文件放回目标位置；返回是否成功（失败时调用方必须明确告知用户备份名）。</summary>
@@ -780,10 +803,17 @@ public sealed class DecryptPipeline
         }
     }
 
-    /// <summary>连回滚都失败时的告警文案：必须点明原文存放的备份文件名。</summary>
+    /// <summary>跳过单个文件的提示：不暴露临时文件名、异常原文等内部细节。</summary>
+    internal static string CommitSkipWarning(string entryPath) =>
+        $"写入目标失败，原文件未被改动，已跳过：{entryPath}";
+
+    /// <summary>连回滚都失败时的提示：明确告诉用户原文件现在叫什么名字。</summary>
     internal static string OriginalNotRestoredWarning(string entryPath, string backup) =>
-        $"写入失败且原文件未能自动恢复：{entryPath} 的原文已改名保存在 {Path.GetFileName(backup)}，" +
-        "请手动改回原名后再试。";
+        $"写入失败：{entryPath} 的原文件暂时改名保存为 {Path.GetFileName(backup)}，请把它改回原名后再试。";
+
+    /// <summary>过渡备份删不掉时的提示。</summary>
+    internal static string BackupCleanupNotice(string backup) =>
+        $"临时备份未能自动删除：{Path.GetFileName(backup)}，可手动删除。";
 
     private static string MakeUniquePath(
         string path,
